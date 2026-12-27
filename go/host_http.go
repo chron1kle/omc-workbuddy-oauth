@@ -228,9 +228,16 @@ func signHeaders(spec siteSpec, c credential, h http.Header) {
 // the OpenAI SDK it bundles and the Node its Electron runs it on. The CLI's
 // client has a 1200-second timeout and no retries of its own.
 const (
-	openAISDK    = "6.25.0"
+	openAISDK    = "7.39.0"
 	electronNode = "v22.21.1"
 )
+
+// isCustomModel reports an enterprise or local custom model id, which
+// WorkBuddy's CLI sends without X-Private-Data or X-Agent-Intent.
+func isCustomModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	return strings.HasPrefix(m, "custom:") || strings.HasPrefix(m, "custom-local:")
+}
 
 // sdkPlatform maps Go's platform names to the ones the OpenAI SDK reports.
 func sdkPlatform() (os, arch string) {
@@ -251,8 +258,15 @@ func sdkPlatform() (os, arch string) {
 }
 
 // chatHeaders adds what the CLI puts on a model request alone: the agent type,
-// the runtime a build names, and the OpenAI SDK's own headers.
-func chatHeaders(spec siteSpec, h http.Header) {
+// the runtime a build names, privacy opt-out for non-custom models, and the
+// OpenAI SDK's own headers.
+func chatHeaders(spec siteSpec, model string, h http.Header) {
+	if isCustomModel(model) {
+		h.Del("X-Private-Data")
+		h.Del("X-Agent-Intent")
+	} else {
+		h.Set("X-Private-Data", "true")
+	}
 	h.Set("X-Agent-Type", "main")
 	h.Set("X-Agent-Runtime", "local-agent")
 	h.Set("Accept", "application/json")

@@ -31,8 +31,8 @@ plugins:
     omc-workbuddy-oauth:
       enabled: true
       max_concurrency: 3
-      app_version: 5.9.3
-      cli_version: 2.165.0
+      app_version: 5.13.2
+      cli_version: 2.185.0
       # workbuddy (default) or workbuddy-ai. Only a fallback: a login request that
       # names an entry picks that entry's build.
       site: workbuddy
@@ -288,8 +288,10 @@ own desktop sends:
 - the client attribution its usage list reads: `X-Agent-Purpose: conversation`,
   `X-IDE-Name: WorkBuddy`, `X-IDE-Version`, `X-Agent-Intent: craft`,
   `X-Requested-With`;
-- the model request's own: `X-Agent-Type: main`, `X-Agent-Runtime: local-agent`, and
-  the `X-Stainless-*` headers of the OpenAI SDK the CLI bundles;
+- the model request's own: `X-Private-Data: true` (omitted, along with
+  `X-Agent-Intent`, for `custom:` / `custom-local:` models), `X-Agent-Type: main`,
+  `X-Agent-Runtime: local-agent`, and the `X-Stainless-*` headers of the OpenAI
+  SDK the CLI bundles;
 - the conversation's ids: `X-Conversation-ID`, `X-Conversation-Request-ID`,
   `X-Conversation-Message-ID` and `X-Request-ID`.
 
@@ -333,7 +335,16 @@ The chat request body is shaped for the endpoint:
 - A chat that names no reasoning level is given the model's default one, unless its
   output budget is 1024 tokens or less: such a request cannot have meant to think,
   and WorkBuddy would spend the whole budget on reasoning.
-- A `11128` refusal includes WorkBuddy's own reason and, when available, the
+- Known agent-prompt fingerprints that trigger WorkBuddy China's channel check
+  (`11128`, including Claude Code, Codex, and DeepSeek Harness identity and
+  file-reference lines) are reworded case-insensitively while preserving meaning.
+  If a custom system prompt still triggers a channel-check `11128` before any
+  output is sent, the plugin attempts a same-credential compatibility rescue
+  (first softening generic agent openers in system/assistant messages, then
+  moving custom system instructions into `<instructions>` inside the first user
+  message alongside WorkBuddy's default system prompt) and remembers the working
+  shape for subsequent turns of the same system prompt. A refusal that still
+  fails after rescue includes WorkBuddy's own reason and, when available, the
   upstream request ID. See [Error handling](#error-handling).
 
 Token counting is not supported and answers `501`. WorkBuddy documents no
@@ -414,9 +425,11 @@ CPA's routing policy and whether streaming output has already started.
 
 CPA owns account selection, retries, cooldowns and provider fallback. A
 `request_scoped` error stops the request by default, including other providers.
-A channel refusal instead follows CPA's normal `403` policy, which may cool
-that credential for the model and try another credential or provider. The
-plugin never retries the request, switches accounts or sets host routing rules.
+A channel refusal (`11128`) that still fails after same-credential prompt
+compatibility rescue follows CPA's normal `403` policy, which may cool that
+credential for the model and try another credential (such as an international
+WorkBuddy AI account) or a backup provider. The plugin never switches accounts
+or sets host routing rules.
 
 On CPA v8.1.25, operators who want fallback without cooldown for these refusals
 can use the following **CPA** rule under `oauth` (not a plugin setting; flat

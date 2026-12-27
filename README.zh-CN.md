@@ -125,8 +125,8 @@ plugins:
 | --- | --- | --- | --- |
 | `site` | enum | `workbuddy` | 未指定入口时的兜底版本：`workbuddy`、`workbuddy-ai` |
 | `max_concurrency` | integer | `3` | 每凭证 1–100 个并发请求 |
-| `app_version` | string | `5.9.3` | 客户端 `User-Agent` 声称的 WorkBuddy 桌面版本 |
-| `cli_version` | string | `2.165.0` | 客户端 `User-Agent` 声称的 WorkBuddy CLI 版本 |
+| `app_version` | string | `5.13.2`（国际版 `5.12.5`） | 客户端 `User-Agent` 声称的 WorkBuddy 桌面版本覆盖值 |
+| `cli_version` | string | `2.185.0`（国际版 `2.181.0`） | 客户端 `User-Agent` 声称的 WorkBuddy CLI 版本覆盖值 |
 
 WorkBuddy 会拒绝 `User-Agent` 不以 `WorkBuddy/<version>` 开头的对话（错误 `10085`），
 因此两个版本号属于配置而不是常量：厂商升级构建不需要新版本发布。

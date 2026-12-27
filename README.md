@@ -143,8 +143,8 @@ Releases are created by GitHub Actions whenever a `v*` tag is pushed.
 | --- | --- | --- | --- |
 | `site` | enum | `workbuddy` | Fallback build when a login request names no entry: `workbuddy`, `workbuddy-ai` |
 | `max_concurrency` | integer | `3` | 1–100 requests per credential |
-| `app_version` | string | `5.9.3` | WorkBuddy desktop version the client claims in its `User-Agent` |
-| `cli_version` | string | `2.165.0` | WorkBuddy CLI version the client claims |
+| `app_version` | string | `5.13.2` (`5.12.5` for AI) | WorkBuddy desktop version override claimed in `User-Agent` |
+| `cli_version` | string | `2.185.0` (`2.181.0` for AI) | WorkBuddy CLI version override claimed in `User-Agent` |
 
 WorkBuddy refuses a chat whose `User-Agent` does not start `WorkBuddy/<version>`
 (error `10085`), so the two version fields are configuration rather than constants:

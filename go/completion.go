@@ -365,17 +365,17 @@ func (b *completionBuilder) completion() ([]byte, error) {
 
 // Both success and refusal can arrive under HTTP 200. Only actual SSE data
 // lines count as events; a JSON error message can itself contain "data:".
-func (r upstreamResponse) aggregateStream(body []byte) ([]byte, *float64, error) {
+func (r upstreamResponse) aggregateStream(body []byte) ([]byte, *float64, bool, error) {
 	var buf sseBuffer
 	frames := append(buf.push(body), buf.flush()...)
 	if len(frames) == 0 && json.Valid(body) {
-		return nil, nil, r.httpFailure(body)
+		return nil, nil, isChannelCheckBody(body), r.httpFailure(body)
 	}
 	builder := newCompletionBuilder(r.model)
 	var credits *float64
 	for _, frame := range frames {
 		if frame.refusal != nil {
-			return nil, nil, r.classify(*frame.refusal)
+			return nil, nil, frame.refusal.isChannelCheckRefusal(), r.classify(*frame.refusal)
 		}
 		if frame.credits != nil {
 			credits = frame.credits
@@ -387,7 +387,7 @@ func (r upstreamResponse) aggregateStream(body []byte) ([]byte, *float64, error)
 	}
 	payload, err := builder.completion()
 	if err != nil {
-		return nil, nil, pluginabi.NewError("upstream_error", err.Error(), http.StatusBadGateway)
+		return nil, nil, false, pluginabi.NewError("upstream_error", err.Error(), http.StatusBadGateway)
 	}
-	return payload, credits, nil
+	return payload, credits, false, nil
 }

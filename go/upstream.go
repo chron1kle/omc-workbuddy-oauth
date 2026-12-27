@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -97,6 +98,21 @@ func (c chunkMetadata) refusal() (code, message, requestID string) {
 func (c chunkMetadata) hasError() bool {
 	code, message, _ := c.refusal()
 	return (code != "" && code != "0") || message != ""
+}
+
+// isChannelCheckRefusal reports a WorkBuddy 11128 channel-check refusal rather
+// than a structural "first message is not system prompt" error.
+func (c chunkMetadata) isChannelCheckRefusal() bool {
+	code, message, _ := c.refusal()
+	return code == "11128" && !strings.Contains(strings.ToLower(message), "first message is not system prompt")
+}
+
+func isChannelCheckBody(body []byte) bool {
+	var reply chunkMetadata
+	if json.Unmarshal(bytes.TrimSpace(body), &reply) != nil {
+		return false
+	}
+	return reply.isChannelCheckRefusal()
 }
 
 func (r upstreamResponse) httpFailure(body []byte) error {

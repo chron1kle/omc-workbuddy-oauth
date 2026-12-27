@@ -87,6 +87,7 @@ func resetPluginState() {
 	denialsLoaded = false
 	denialMu.Unlock()
 	resetConversationKeyCache()
+	resetPromptRescueCache()
 	_ = configure(nil)
 }
 
@@ -702,6 +703,259 @@ func TestChannelRefusalLeavesCredentialSelectionToCPA(t *testing.T) {
 	}
 }
 
+func TestExecuteChannelCheck11128RescueAndMemoization(t *testing.T) {
+	modelConfig := jsonReply(200, `{"code":0,"data":{"agents":[{"name":"cli","models":["deepseek-v4.1-flash"]}],"models":[{"id":"deepseek-v4.1-flash"}]}}`)
+
+	t.Run("comma rescue succeeds and memoizes for subsequent turns", func(t *testing.T) {
+		resetPluginState()
+		chats := 0
+		sender := &fakeSender{reply: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			if strings.HasSuffix(req.URL, modelsPath) {
+				return modelConfig, nil
+			}
+			chats++
+			if strings.Contains(string(req.Body), "You are a coding agent built on CustomTool.") {
+				return jsonReply(400, `{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}`), nil
+			}
+			if !strings.Contains(string(req.Body), "You are a coding agent, built on CustomTool.") {
+				t.Fatalf("unexpected rescued body: %s", req.Body)
+			}
+			return jsonReply(200, "data: {\"choices\":[{\"delta\":{\"content\":\"rescued\"},\"finish_reason\":\"stop\"}]}\n\n"), nil
+		}}
+		req := pluginapi.ExecutorRequest{
+			AuthID: "cn-1", StorageJSON: testCredential(siteWorkBuddy), Model: "deepseek-v4.1-flash",
+			Payload: []byte(`{"messages":[{"role":"system","content":"You are a coding agent built on CustomTool."},{"role":"user","content":"hi"}]}`),
+		}
+		out, err := execute(req, sender)
+		if err != nil || chats != 2 || !strings.Contains(string(out.Payload), `"content":"rescued"`) {
+			t.Fatalf("first turn: chats=%d err=%v payload=%s", chats, err, out.Payload)
+		}
+		// Second turn with the same system prompt applies commaPaused upfront without a 11128 round-trip.
+		out, err = execute(req, sender)
+		if err != nil || chats != 3 || !strings.Contains(string(out.Payload), `"content":"rescued"`) {
+			t.Fatalf("second turn: chats=%d err=%v payload=%s", chats, err, out.Payload)
+		}
+	})
+
+	t.Run("systemAsUser rescue succeeds for custom persona and memoizes", func(t *testing.T) {
+		resetPluginState()
+		chats := 0
+		sender := &fakeSender{reply: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			if strings.HasSuffix(req.URL, modelsPath) {
+				return modelConfig, nil
+			}
+			chats++
+			var body struct {
+				Messages []struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"messages"`
+			}
+			_ = json.Unmarshal(req.Body, &body)
+			if len(body.Messages) > 0 && body.Messages[0].Role == "system" && strings.Contains(body.Messages[0].Content, "Secret Persona Rules") {
+				return jsonReply(400, `{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}`), nil
+			}
+			if len(body.Messages) < 2 || body.Messages[0].Content != defaultSystem || !strings.Contains(body.Messages[1].Content, "<instructions>\nSecret Persona Rules\n</instructions>") {
+				t.Fatalf("unexpected moved body: %s", req.Body)
+			}
+			return jsonReply(200, "data: {\"choices\":[{\"delta\":{\"content\":\"moved-ok\"},\"finish_reason\":\"stop\"}]}\n\n"), nil
+		}}
+		req := pluginapi.ExecutorRequest{
+			AuthID: "cn-1", StorageJSON: testCredential(siteWorkBuddy), Model: "deepseek-v4.1-flash",
+			Payload: []byte(`{"messages":[{"role":"system","content":"Secret Persona Rules"},{"role":"user","content":"hello"}]}`),
+		}
+		out, err := execute(req, sender)
+		if err != nil || chats != 2 || !strings.Contains(string(out.Payload), `"content":"moved-ok"`) {
+			t.Fatalf("first turn: chats=%d err=%v payload=%s", chats, err, out.Payload)
+		}
+		// Second turn goes directly with systemAsUser.
+		out, err = execute(req, sender)
+		if err != nil || chats != 3 || !strings.Contains(string(out.Payload), `"content":"moved-ok"`) {
+			t.Fatalf("second turn: chats=%d err=%v payload=%s", chats, err, out.Payload)
+		}
+	})
+
+	t.Run("persistent 11128 after rescue returns 403 forbidden without caching", func(t *testing.T) {
+		resetPluginState()
+		chats := 0
+		sender := &fakeSender{reply: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			if strings.HasSuffix(req.URL, modelsPath) {
+				return modelConfig, nil
+			}
+			chats++
+			return jsonReply(400, `{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}`), nil
+		}}
+		req := pluginapi.ExecutorRequest{
+			AuthID: "cn-1", StorageJSON: testCredential(siteWorkBuddy), Model: "deepseek-v4.1-flash",
+			Payload: []byte(`{"messages":[{"role":"system","content":"Custom system text"},{"role":"user","content":"hi"}]}`),
+		}
+		_, err := execute(req, sender)
+		var detail *pluginabi.Error
+		if !errors.As(err, &detail) || detail.Code != "forbidden" || detail.HTTPStatus != http.StatusForbidden || chats != 2 {
+			t.Fatalf("chats=%d err=%#v", chats, err)
+		}
+		promptKey := systemPromptKey(siteWorkBuddy, chatOf(t, string(req.Payload)))
+		if got := lookupPromptRescue(promptKey); got != rescueNone {
+			t.Fatalf("failed rescue was cached: %v", got)
+		}
+	})
+
+	t.Run("structural 11128 first message is not system prompt does not retry", func(t *testing.T) {
+		resetPluginState()
+		chats := 0
+		sender := &fakeSender{reply: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+			if strings.HasSuffix(req.URL, modelsPath) {
+				return modelConfig, nil
+			}
+			chats++
+			return jsonReply(400, `{"code":11128,"msg":"first message is not system prompt"}`), nil
+		}}
+		req := pluginapi.ExecutorRequest{
+			AuthID: "cn-1", StorageJSON: testCredential(siteWorkBuddy), Model: "deepseek-v4.1-flash",
+			Payload: []byte(`{"messages":[{"role":"system","content":"Custom system text"},{"role":"user","content":"hi"}]}`),
+		}
+		_, err := execute(req, sender)
+		var detail *pluginabi.Error
+		if !errors.As(err, &detail) || detail.Code != pluginabi.ErrorCodeRequestScoped || detail.HTTPStatus != http.StatusBadRequest || chats != 1 {
+			t.Fatalf("chats=%d err=%#v", chats, err)
+		}
+	})
+}
+
+func TestExecuteStreamChannelCheck11128Rescue(t *testing.T) {
+	modelConfig := jsonReply(200, `{"code":0,"data":{"agents":[{"name":"cli","models":["deepseek-v4.1-flash"]}],"models":[{"id":"deepseek-v4.1-flash"}]}}`)
+	sender := &fakeSender{reply: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+		return modelConfig, nil
+	}}
+
+	t.Run("HTTP 400 JSON 11128 rescues via systemAsUser before opening stream", func(t *testing.T) {
+		resetPluginState()
+		origOpen, origRead, origEmit, origFinished := openHTTPStream, readStreamChunk, emitStreamFrame, pumpFinished
+		t.Cleanup(func() {
+			openHTTPStream, readStreamChunk, emitStreamFrame, pumpFinished = origOpen, origRead, origEmit, origFinished
+		})
+
+		opens := 0
+		openHTTPStream = func(plan requestPlan, callbackID string) (hostStreamResponse, error) {
+			opens++
+			if opens == 1 {
+				return hostStreamResponse{StatusCode: 400, Headers: http.Header{"Content-Type": {"application/json"}}, StreamID: "s-refuse"}, nil
+			}
+			var sent struct {
+				Messages []struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"messages"`
+			}
+			if err := json.Unmarshal(plan.HTTP.Body, &sent); err != nil {
+				t.Fatalf("decode second attempt body: %v", err)
+			}
+			if len(sent.Messages) < 2 || sent.Messages[0].Content != defaultSystem || !strings.Contains(sent.Messages[1].Content, "<instructions>\nCustom stream rules\n</instructions>") {
+				t.Fatalf("second attempt did not move system to user: %s", plan.HTTP.Body)
+			}
+			return hostStreamResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"text/event-stream"}}, StreamID: "s-ok"}, nil
+		}
+		readStreamChunk = func(id string) (hostReadResponse, error) {
+			if id == "s-refuse" {
+				return hostReadResponse{Payload: []byte(`{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}`), Done: true}, nil
+			}
+			return hostReadResponse{Payload: []byte("data: {\"choices\":[{\"delta\":{\"content\":\"stream-rescued\"},\"finish_reason\":\"stop\"}]}\n\n"), Done: true}, nil
+		}
+		var outMu sync.Mutex
+		var frames []string
+		emitStreamFrame = func(_ string, payload []byte, _ []usageMeasurement) error {
+			outMu.Lock()
+			frames = append(frames, string(payload))
+			outMu.Unlock()
+			return nil
+		}
+		done := make(chan string, 2)
+		pumpFinished = func(source string) { done <- source }
+
+		payload := []byte(`{"messages":[{"role":"system","content":"Custom stream rules"},{"role":"user","content":"hi"}]}`)
+		if _, err := executeStream(pluginapi.ExecutorRequest{AuthID: "cn-s1", Model: "deepseek-v4.1-flash", Payload: payload, StorageJSON: testCredential(siteWorkBuddy)}, "cb", "out-1", sender); err != nil {
+			t.Fatalf("executeStream error: %v", err)
+		}
+		select {
+		case src := <-done:
+			if src != "s-ok" {
+				t.Fatalf("finished stream = %q, want s-ok", src)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("rescued stream did not finish")
+		}
+		outMu.Lock()
+		joined := strings.Join(frames, "")
+		outMu.Unlock()
+		if opens != 2 || !strings.Contains(joined, `"content":"stream-rescued"`) {
+			t.Fatalf("opens=%d frames=%q", opens, joined)
+		}
+	})
+
+	t.Run("HTTP 200 SSE first-frame 11128 rescues cleanly without leaking gate", func(t *testing.T) {
+		resetPluginState()
+		origOpen, origRead, origEmit, origFinished := openHTTPStream, readStreamChunk, emitStreamFrame, pumpFinished
+		t.Cleanup(func() {
+			openHTTPStream, readStreamChunk, emitStreamFrame, pumpFinished = origOpen, origRead, origEmit, origFinished
+		})
+
+		opens := 0
+		openHTTPStream = func(plan requestPlan, callbackID string) (hostStreamResponse, error) {
+			opens++
+			if opens == 1 {
+				return hostStreamResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"text/event-stream"}}, StreamID: "s-sse-refuse"}, nil
+			}
+			return hostStreamResponse{StatusCode: 200, Headers: http.Header{"Content-Type": {"text/event-stream"}}, StreamID: "s-sse-ok"}, nil
+		}
+		readStreamChunk = func(id string) (hostReadResponse, error) {
+			if id == "s-sse-refuse" {
+				return hostReadResponse{Payload: []byte("data: {\"code\":11128,\"msg\":\"Illegal API invocation from an unapproved channel\"}\n\n"), Done: true}, nil
+			}
+			return hostReadResponse{Payload: []byte("data: {\"choices\":[{\"delta\":{\"content\":\"sse-rescued\"},\"finish_reason\":\"stop\"}]}\n\n"), Done: true}, nil
+		}
+		var outMu sync.Mutex
+		var frames []string
+		emitStreamFrame = func(_ string, payload []byte, _ []usageMeasurement) error {
+			outMu.Lock()
+			frames = append(frames, string(payload))
+			outMu.Unlock()
+			return nil
+		}
+		done := make(chan string, 4)
+		pumpFinished = func(source string) { done <- source }
+
+		payload := []byte(`{"messages":[{"role":"system","content":"Custom SSE rules"},{"role":"user","content":"hi"}]}`)
+		if _, err := executeStream(pluginapi.ExecutorRequest{AuthID: "cn-s2", Model: "deepseek-v4.1-flash", Payload: payload, StorageJSON: testCredential(siteWorkBuddy)}, "cb", "out-2", sender); err != nil {
+			t.Fatalf("executeStream error: %v", err)
+		}
+		gotOK := false
+		deadline := time.After(2 * time.Second)
+		for !gotOK {
+			select {
+			case src := <-done:
+				if src == "s-sse-ok" {
+					gotOK = true
+				}
+			case <-deadline:
+				t.Fatal("rescued SSE stream did not finish")
+			}
+		}
+		outMu.Lock()
+		joined := strings.Join(frames, "")
+		outMu.Unlock()
+		if opens != 2 || !strings.Contains(joined, `"content":"sse-rescued"`) {
+			t.Fatalf("opens=%d frames=%q", opens, joined)
+		}
+		// Gate must be completely released after both attempts finish.
+		gateMu.Lock()
+		active := gates["cn-s2"].active
+		gateMu.Unlock()
+		if active != 0 {
+			t.Fatalf("credential gate leaked: active = %d", active)
+		}
+	})
+}
+
 func TestExecutePreservesRefusalInOKResponse(t *testing.T) {
 	resetPluginState()
 	const refusal = `{"error":{"data":{"code":11128,"msg":"invalid data: channel refused","requestId":"trace-123"}}}`
@@ -722,7 +976,7 @@ func TestExecutePreservesRefusalInOKResponse(t *testing.T) {
 
 func TestEmptyStreamDoesNotExposeRawEvents(t *testing.T) {
 	reply := upstreamResponse{credential: testAccount(t), status: http.StatusOK}
-	_, _, err := reply.aggregateStream([]byte(": upstream comment\n\ndata: [DONE]\n\n"))
+	_, _, _, err := reply.aggregateStream([]byte(": upstream comment\n\ndata: [DONE]\n\n"))
 	var detail *pluginabi.Error
 	if !errors.As(err, &detail) || detail.HTTPStatus != http.StatusBadGateway || strings.Contains(detail.Message, "upstream comment") || strings.Contains(detail.Message, "[DONE]") {
 		t.Fatalf("empty stream: %v", err)
@@ -1045,7 +1299,7 @@ func TestStreamStandaloneUsageEventEmitsMeasurementOnly(t *testing.T) {
 		buffered := "data: {\"id\":\"chat-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n" +
 			"data: {\"id\":\"chat-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2,\"total_tokens\":11}}\n\n" +
 			"data: " + usageEvent + "\n\n"
-		payload, credits, err := (upstreamResponse{credential: testAccount(t), model: "glm-5.3", status: http.StatusOK}).aggregateStream([]byte(buffered))
+		payload, credits, _, err := (upstreamResponse{credential: testAccount(t), model: "glm-5.3", status: http.StatusOK}).aggregateStream([]byte(buffered))
 		if err != nil || credits == nil || *credits != 0.03 || !strings.Contains(string(payload), `"total_tokens":11`) {
 			t.Fatalf("%s: aggregateStream = %s, credits=%v, err=%v", usageEvent, payload, credits, err)
 		}
@@ -1055,7 +1309,7 @@ func TestStreamStandaloneUsageEventEmitsMeasurementOnly(t *testing.T) {
 	bufferedUntyped := "data: {\"id\":\"chat-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n" +
 		"data: {\"id\":\"chat-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2,\"total_tokens\":11}}\n\n" +
 		"data: {\"id\":\"chat-1\",\"choices\":[],\"usage\":{\"credit\":0.04}}\n\n"
-	payload, credits, err := (upstreamResponse{credential: testAccount(t), model: "glm-5.3", status: http.StatusOK}).aggregateStream([]byte(bufferedUntyped))
+	payload, credits, _, err := (upstreamResponse{credential: testAccount(t), model: "glm-5.3", status: http.StatusOK}).aggregateStream([]byte(bufferedUntyped))
 	if err != nil || credits == nil || *credits != 0.04 || !strings.Contains(string(payload), `"total_tokens":11`) {
 		t.Fatalf("untyped trailing credit chunk clobbered usage: %s, credits=%v, err=%v", payload, credits, err)
 	}

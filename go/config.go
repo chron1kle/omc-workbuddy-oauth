@@ -9,12 +9,15 @@ import (
 )
 
 // defaultAppVersion and defaultCLIVersion are the desktop build and the CLI it
-// bundles that the plugin presents itself as. WorkBuddy refuses a chat whose
+// bundles that the plugin presents itself as for the China build, with the
+// international build's own defaults beside them. WorkBuddy refuses a chat whose
 // User-Agent does not start "WorkBuddy/<version>" (error 10085), so both are
 // configuration: a vendor build bump is a config change, not a new release.
 const (
-	defaultAppVersion = "5.9.3"
-	defaultCLIVersion = "2.165.0"
+	defaultAppVersion   = "5.13.2"
+	defaultCLIVersion   = "2.185.0"
+	defaultAIAppVersion = "5.12.5"
+	defaultAICLIVersion = "2.181.0"
 )
 
 type config struct {
@@ -32,6 +35,9 @@ type config struct {
 	// of the list from the first request, so CPA never routes one to this
 	// credential.
 	ExcludeModels []string `yaml:"exclude_models"`
+
+	appVersionExplicit bool
+	cliVersionExplicit bool
 }
 
 var configMu sync.RWMutex
@@ -51,9 +57,31 @@ func getConfig() config { configMu.RLock(); defer configMu.RUnlock(); return cur
 func configure(raw []byte) error {
 	c := defaults()
 	if len(raw) > 0 {
-		if err := yaml.Unmarshal(raw, &c); err != nil {
+		var in struct {
+			Site           *string  `yaml:"site"`
+			MaxConcurrency *int     `yaml:"max_concurrency"`
+			AppVersion     *string  `yaml:"app_version"`
+			CLIVersion     *string  `yaml:"cli_version"`
+			ExcludeModels  []string `yaml:"exclude_models"`
+		}
+		if err := yaml.Unmarshal(raw, &in); err != nil {
 			return fmt.Errorf("invalid plugin configuration")
 		}
+		if in.Site != nil {
+			c.Site = *in.Site
+		}
+		if in.MaxConcurrency != nil {
+			c.MaxConcurrency = *in.MaxConcurrency
+		}
+		if in.AppVersion != nil {
+			c.AppVersion = *in.AppVersion
+			c.appVersionExplicit = true
+		}
+		if in.CLIVersion != nil {
+			c.CLIVersion = *in.CLIVersion
+			c.cliVersionExplicit = true
+		}
+		c.ExcludeModels = in.ExcludeModels
 	}
 	c.Site = strings.ToLower(strings.TrimSpace(c.Site))
 	if c.Site == "" {
@@ -145,14 +173,19 @@ func cleanVersion(value, field string) (string, error) {
 }
 
 // configuredSpec adopts the pinned client identity, so the build a config names
-// is what every request claims.
+// is what every request claims. When app_version / cli_version are left at their
+// defaults, each build keeps its own shipped desktop and CLI version.
 func configuredSpec(id string) (siteSpec, bool) {
 	s, ok := siteFor(id)
 	if !ok {
 		return s, false
 	}
 	cfg := getConfig()
-	s.App = cfg.AppVersion
-	s.CLI = cfg.CLIVersion
+	if cfg.appVersionExplicit {
+		s.App = cfg.AppVersion
+	}
+	if cfg.cliVersionExplicit {
+		s.CLI = cfg.CLIVersion
+	}
 	return s, true
 }

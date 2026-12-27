@@ -40,33 +40,90 @@ func acquire(id string) func() {
 }
 
 type requestPlan struct {
-	HTTP       pluginapi.HTTPRequest
-	Model      string
-	Credential credential
+	HTTP               pluginapi.HTTPRequest
+	Model              string
+	Credential         credential
+	Spec               siteSpec
+	Session            string
+	Chat               map[string]any
+	PromptKey          string
+	CommaTouchedSystem bool
+}
+
+func (plan requestPlan) buildHTTP(chat map[string]any) (pluginapi.HTTPRequest, error) {
+	body, err := json.Marshal(chat)
+	if err != nil {
+		return pluginapi.HTTPRequest{}, pluginabi.NewError("invalid_request", "invalid chat completion request", 400)
+	}
+	headers := http.Header{}
+	signHeaders(plan.Spec, plan.Credential, headers)
+	chatHeaders(plan.Spec, plan.Model, headers)
+	messages, _ := chat["messages"].([]any)
+	attend(headers, messages, plan.Session, plan.Credential)
+	headers.Set("Content-Type", "application/json")
+	return pluginapi.HTTPRequest{Method: "POST", URL: plan.Spec.Endpoint + chatPath, Headers: headers, Body: body}, nil
+}
+
+// nextChannelRescue builds the next same-credential request shape after a
+// WorkBuddy 11128 channel-check refusal: first inserting a comma into generic
+// agent openers in system/assistant messages, then moving custom system
+// instructions into the first user message. It returns false once no stronger
+// rewrite applies so a refused request never loops.
+func (plan requestPlan) nextChannelRescue(current rescueMode) (requestPlan, rescueMode, bool) {
+	if plan.Chat == nil {
+		return requestPlan{}, current, false
+	}
+	if current < rescueComma {
+		candidate := cloneMap(plan.Chat)
+		if changed, touchedSystem := commaPaused(candidate); changed {
+			httpReq, err := plan.buildHTTP(candidate)
+			if err == nil {
+				next := plan
+				next.Chat = candidate
+				next.HTTP = httpReq
+				next.CommaTouchedSystem = touchedSystem
+				return next, rescueComma, true
+			}
+		}
+	}
+	if current < rescueMove {
+		candidate := cloneMap(plan.Chat)
+		if systemAsUser(candidate) {
+			httpReq, err := plan.buildHTTP(candidate)
+			if err == nil {
+				next := plan
+				next.Chat = candidate
+				next.HTTP = httpReq
+				next.CommaTouchedSystem = false
+				return next, rescueMove, true
+			}
+		}
+	}
+	return requestPlan{}, current, false
 }
 
 // prepareRequest turns an OpenAI chat completion into a signed WorkBuddy request.
-func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPlan, error) {
+func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPlan, rescueMode, error) {
 	var plan requestPlan
 	c, err := readCredential(req.StorageJSON)
 	if err != nil {
-		return plan, pluginabi.NewError("invalid_auth", "invalid WorkBuddy credential", 401)
+		return plan, rescueNone, pluginabi.NewError("invalid_auth", "invalid WorkBuddy credential", 401)
 	}
 	spec, ok := configuredSpec(c.Site)
 	if !ok {
-		return plan, pluginabi.NewError("invalid_auth", "invalid WorkBuddy credential", 401)
+		return plan, rescueNone, pluginabi.NewError("invalid_auth", "invalid WorkBuddy credential", 401)
 	}
 	model := trimModelPrefix(strings.TrimSpace(req.Model))
 	if model == "" {
-		return plan, pluginabi.NewError("invalid_request", "model is required", 400)
+		return plan, rescueNone, pluginabi.NewError("invalid_request", "model is required", 400)
 	}
 	chat, err := parseChat(req.Payload)
 	if err != nil {
-		return plan, pluginabi.NewError("invalid_request", err.Error(), 400)
+		return plan, rescueNone, pluginabi.NewError("invalid_request", err.Error(), 400)
 	}
 	m, ok := findModel(sender, c, spec, model)
 	if !ok {
-		return plan, pluginabi.NewError("unknown_model", fmt.Sprintf("unknown WorkBuddy model %q", model), 400)
+		return plan, rescueNone, pluginabi.NewError("unknown_model", fmt.Sprintf("unknown WorkBuddy model %q", model), 400)
 	}
 	normalizeChat(chat, m)
 	// WorkBuddy refuses a chat it cannot stream, so every request is streamed
@@ -80,20 +137,42 @@ func prepareRequest(req pluginapi.ExecutorRequest, sender httpSender) (requestPl
 	options["include_usage"] = true
 	chat["stream_options"] = options
 	chat["model"] = m.Key
-	body, err := json.Marshal(chat)
-	if err != nil {
-		return plan, pluginabi.NewError("invalid_request", "invalid chat completion request", 400)
+
+	promptKey := systemPromptKey(c.Site, chat)
+	initialMode := rescueNone
+	switch lookupPromptRescue(promptKey) {
+	case rescueMove:
+		if systemAsUser(chat) {
+			initialMode = rescueMove
+		}
+	case rescueComma:
+		if changed, _ := commaPaused(chat); changed {
+			initialMode = rescueComma
+		}
 	}
-	headers := http.Header{}
-	signHeaders(spec, c, headers)
-	chatHeaders(spec, headers)
-	messages, _ := chat["messages"].([]any)
-	attend(headers, messages, sessionOf(req.Headers), c)
-	headers.Set("Content-Type", "application/json")
-	plan.HTTP = pluginapi.HTTPRequest{Method: "POST", URL: spec.Endpoint + chatPath, Headers: headers, Body: body}
-	plan.Model = m.Key
-	plan.Credential = c
-	return plan, nil
+
+	plan = requestPlan{
+		Model:      m.Key,
+		Credential: c,
+		Spec:       spec,
+		Session:    sessionOf(req.Headers),
+		Chat:       chat,
+		PromptKey:  promptKey,
+	}
+	httpReq, err := plan.buildHTTP(chat)
+	if err != nil {
+		return plan, rescueNone, err
+	}
+	plan.HTTP = httpReq
+	return plan, initialMode, nil
+}
+
+func (plan requestPlan) rememberRescue(mode rescueMode) {
+	if mode == rescueMove {
+		rememberPromptRescue(plan.PromptKey, rescueMove)
+	} else if mode == rescueComma && plan.CommaTouchedSystem {
+		rememberPromptRescue(plan.PromptKey, rescueComma)
+	}
 }
 
 func (plan requestPlan) response(status int, headers http.Header) upstreamResponse {
@@ -111,35 +190,50 @@ type executorResponse struct {
 // execute answers one non-streaming chat completion. WorkBuddy always streams, so
 // the buffered body is read as SSE either way.
 func execute(req pluginapi.ExecutorRequest, sender httpSender) (executorResponse, error) {
-	plan, err := prepareRequest(req, sender)
+	plan, rescueStage, err := prepareRequest(req, sender)
 	if err != nil {
 		return executorResponse{}, err
 	}
 	release := acquire(req.AuthID)
 	defer release()
-	resp, err := sender.Do(plan.HTTP)
-	if err != nil {
-		return executorResponse{}, transportFailure(err)
-	}
-	reply := plan.response(resp.StatusCode, resp.Headers)
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return executorResponse{}, reply.httpFailure(resp.Body)
-	}
-	payload, credits, err := reply.aggregateStream(resp.Body)
-	if err != nil {
-		return executorResponse{}, err
-	}
-	return executorResponse{
-		ExecutorResponse: pluginapi.ExecutorResponse{
-			Payload: payload,
-			Headers: http.Header{"Content-Type": {"application/json"}},
-			Metadata: map[string]any{
-				"upstream_host":  plan.Credential.Site,
-				"upstream_model": plan.Model,
+	for {
+		resp, err := sender.Do(plan.HTTP)
+		if err != nil {
+			return executorResponse{}, transportFailure(err)
+		}
+		reply := plan.response(resp.StatusCode, resp.Headers)
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			if isChannelCheckBody(resp.Body) {
+				if nextPlan, nextMode, ok := plan.nextChannelRescue(rescueStage); ok {
+					plan, rescueStage = nextPlan, nextMode
+					continue
+				}
+			}
+			return executorResponse{}, reply.httpFailure(resp.Body)
+		}
+		payload, credits, channelCheck, err := reply.aggregateStream(resp.Body)
+		if err != nil {
+			if channelCheck {
+				if nextPlan, nextMode, ok := plan.nextChannelRescue(rescueStage); ok {
+					plan, rescueStage = nextPlan, nextMode
+					continue
+				}
+			}
+			return executorResponse{}, err
+		}
+		plan.rememberRescue(rescueStage)
+		return executorResponse{
+			ExecutorResponse: pluginapi.ExecutorResponse{
+				Payload: payload,
+				Headers: http.Header{"Content-Type": {"application/json"}},
+				Metadata: map[string]any{
+					"upstream_host":  plan.Credential.Site,
+					"upstream_model": plan.Model,
+				},
 			},
-		},
-		UsageMeasurements: creditMeasurements(credits),
-	}, nil
+			UsageMeasurements: creditMeasurements(credits),
+		}, nil
+	}
 }
 
 type hostStreamResponse struct {
@@ -245,6 +339,7 @@ type streamPump struct {
 	done           bool
 	seenEvent      bool
 	jsonBody       []byte
+	channelCheck   bool
 }
 
 // firstFrameWindow is how long a streaming request waits for WorkBuddy's first
@@ -275,6 +370,7 @@ func (p *streamPump) read() ([]sseFrame, error) {
 			}
 			p.jsonBody = append(p.jsonBody, chunk.Payload...)
 			if p.done {
+				p.channelCheck = isChannelCheckBody(p.jsonBody)
 				return nil, p.reply.httpFailure(p.jsonBody)
 			}
 			return nil, nil
@@ -303,6 +399,7 @@ func (p *streamPump) first() ([]sseFrame, error) {
 		}
 		for _, frame := range frames {
 			if frame.refusal != nil {
+				p.channelCheck = frame.refusal.isChannelCheckRefusal()
 				return nil, p.reply.classify(*frame.refusal)
 			}
 		}
@@ -398,77 +495,106 @@ func (p *streamPump) run() {
 	closeStream(p.target, "")
 }
 
+type firstResult struct {
+	err          error
+	channelCheck bool
+}
+
 // executeStream opens the upstream stream, rejects a refusal before any chunk
 // reaches the client, and then pumps asynchronously.
 func executeStream(req pluginapi.ExecutorRequest, callbackID, streamID string, sender httpSender) (map[string]any, error) {
 	if streamID == "" {
 		return nil, pluginabi.NewError("invalid_request", "stream ID required", 400)
 	}
-	plan, err := prepareRequest(req, sender)
+	plan, rescueStage, err := prepareRequest(req, sender)
 	if err != nil {
 		return nil, err
 	}
 	release := acquire(req.AuthID)
-	response, err := openHTTPStream(plan, callbackID)
-	if err != nil {
-		release()
-		return nil, transportFailure(err)
-	}
-	if response.StreamID == "" {
-		release()
-		return nil, pluginabi.NewError("transport_error", "WorkBuddy upstream stream unavailable", 503)
-	}
-	reply := plan.response(response.StatusCode, response.Headers)
-	contentType := strings.ToLower(response.Headers.Get("Content-Type"))
-	if response.StatusCode < 200 || response.StatusCode >= 300 || strings.Contains(contentType, "application/json") {
-		raw, readErr := readWholeStream(response.StreamID)
-		release()
-		if readErr != nil {
-			return nil, pluginabi.NewError("transport_error", "WorkBuddy upstream stream failed", 503)
-		}
-		return nil, reply.httpFailure(raw)
-	}
-	// Answer the client as soon as the stream is open. Reading until the answer
-	// starts would keep the client waiting through a reasoning model's thinking,
-	// and a refusal WorkBuddy writes as the stream's first event is still caught
-	// inside firstFrameWindow.
-	pump := &streamPump{source: response.StreamID, target: streamID, reply: reply}
-	started := make(chan bool, 1)
-	ready := make(chan error, 1)
-	go func() {
-		if pumpFinished != nil {
-			defer pumpFinished(pump.source)
-		}
-		defer release()
-		defer closeHostStream(pump.source)
-		frames, err := pump.first()
-		ready <- err
-		answered := <-started
+	for {
+		response, err := openHTTPStream(plan, callbackID)
 		if err != nil {
-			if answered {
+			release()
+			return nil, transportFailure(err)
+		}
+		if response.StreamID == "" {
+			release()
+			return nil, pluginabi.NewError("transport_error", "WorkBuddy upstream stream unavailable", 503)
+		}
+		reply := plan.response(response.StatusCode, response.Headers)
+		contentType := strings.ToLower(response.Headers.Get("Content-Type"))
+		if response.StatusCode < 200 || response.StatusCode >= 300 || strings.Contains(contentType, "application/json") {
+			raw, readErr := readWholeStream(response.StreamID)
+			if readErr != nil {
+				release()
+				return nil, pluginabi.NewError("transport_error", "WorkBuddy upstream stream failed", 503)
+			}
+			if isChannelCheckBody(raw) {
+				if nextPlan, nextMode, ok := plan.nextChannelRescue(rescueStage); ok {
+					plan, rescueStage = nextPlan, nextMode
+					continue
+				}
+			}
+			release()
+			return nil, reply.httpFailure(raw)
+		}
+		// Answer the client as soon as the stream is open. Reading until the answer
+		// starts would keep the client waiting through a reasoning model's thinking,
+		// and a refusal WorkBuddy writes as the stream's first event is still caught
+		// inside firstFrameWindow.
+		pump := &streamPump{source: response.StreamID, target: streamID, reply: reply}
+		started := make(chan bool, 1)
+		ready := make(chan firstResult, 1)
+		done := make(chan struct{})
+		attemptPlan, attemptStage := plan, rescueStage
+		go func() {
+			defer close(done)
+			if pumpFinished != nil {
+				defer pumpFinished(pump.source)
+			}
+			defer closeHostStream(pump.source)
+			frames, err := pump.first()
+			ready <- firstResult{err: err, channelCheck: pump.channelCheck}
+			answered := <-started
+			if !answered {
+				return
+			}
+			defer release()
+			if err != nil {
 				// The client has the stream; end it with the refusal instead of
 				// leaving it open. The structured detail keeps the refusal's own
 				// status for the host's routing.
 				closeHostStreamWith(pump.target, err.Error(), err)
+				return
 			}
-			return
+			if len(frames) > 0 {
+				attemptPlan.rememberRescue(attemptStage)
+			}
+			if !pump.deliver(frames) {
+				return
+			}
+			pump.run()
+		}()
+		select {
+		case res := <-ready:
+			if res.err != nil {
+				started <- false
+				<-done
+				if res.channelCheck {
+					if nextPlan, nextMode, ok := plan.nextChannelRescue(rescueStage); ok {
+						plan, rescueStage = nextPlan, nextMode
+						continue
+					}
+				}
+				release()
+				return nil, res.err
+			}
+			started <- true
+		case <-time.After(firstFrameWindow):
+			started <- true
 		}
-		if !pump.deliver(frames) {
-			return
-		}
-		pump.run()
-	}()
-	select {
-	case err := <-ready:
-		if err != nil {
-			started <- false
-			return nil, err
-		}
-		started <- true
-	case <-time.After(firstFrameWindow):
-		started <- true
+		return map[string]any{"headers": http.Header{"Content-Type": {"text/event-stream"}}}, nil
 	}
-	return map[string]any{"headers": http.Header{"Content-Type": {"text/event-stream"}}}, nil
 }
 
 // countTokens is not supported: WorkBuddy documents no token-count endpoint, and

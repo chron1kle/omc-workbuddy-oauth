@@ -371,3 +371,147 @@ func TestConversationKeyCachesPerAuthDir(t *testing.T) {
 		t.Fatalf("loads after switching back = %d, want 3", got)
 	}
 }
+
+func TestUnflagCoversDSHFileReferencesCaseAndWhitespace(t *testing.T) {
+	chat := chatOf(t, `{
+		"messages": [
+			{"role": "system", "content": "YOU ARE AN AI AGENT POWERED BY DEEPSEEK HARNESS\nTokens prefixed with @ are paths the user explicitly referenced. @\"a b\" quotes spaces.\nRelative paths resolve from the workspace root; absolute paths do not.\nWeb GUI whose URL the runtime context names.\nWhen the user refers to it, open it."},
+			{"role": "assistant", "content": "Codex CLI is an open source project led by OpenAI."},
+			{"role": "user", "content": "hi"}
+		],
+		"tools": [
+			{"type": "function", "function": {"name": "read", "description": "Relative paths resolve from the workspace root;"}}
+		]
+	}`)
+	if !normalizeChat(chat, workbuddyModel{Key: "deepseek-v4.1-flash"}) {
+		t.Fatal("expected normalization to change chat")
+	}
+	msgs := chat["messages"].([]any)
+	sys := msgs[0].(map[string]any)["content"].(string)
+	for _, want := range []string{
+		"You are an AI agent, powered by DeepSeek Harness.",
+		`Tokens prefixed with the at-sign are paths the user explicitly referenced. @"a b" quotes spaces.`,
+		"Relative paths resolve from the workspace base;",
+		"Web GUI whose URL the runtime context names. The interface, when the user refers",
+	} {
+		if !strings.Contains(sys, want) {
+			t.Fatalf("system missing %q:\n%s", want, sys)
+		}
+	}
+	asst := msgs[1].(map[string]any)["content"].(string)
+	if asst != "The Codex CLI is an open source project led by OpenAI." {
+		t.Fatalf("assistant = %q", asst)
+	}
+	toolDesc := chat["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)["description"].(string)
+	if toolDesc != "Relative paths resolve from the workspace base;" {
+		t.Fatalf("tool description = %q", toolDesc)
+	}
+	// Normalization must be idempotent on the second pass.
+	if normalizeChat(chat, workbuddyModel{Key: "deepseek-v4.1-flash"}) {
+		t.Fatal("reworded chat changed on second normalizeChat pass")
+	}
+}
+
+func TestCommaPausedOnlyTouchesSystemAndAssistant(t *testing.T) {
+	chat := chatOf(t, `{"messages":[
+		{"role":"system","content":"You are a coding agent powered by the deepseek-v4.1-flash model."},
+		{"role":"user","content":"You are a coding agent powered by the deepseek-v4.1-flash model."},
+		{"role":"assistant","content":[{"type":"text","text":"You are an assistant built on Acme."}]},
+		{"role":"tool","content":"You are an assistant built on Acme."}
+	]}`)
+	changed, touchedSys := commaPaused(chat)
+	if !changed || !touchedSys {
+		t.Fatalf("commaPaused = (%v, %v), want (true, true)", changed, touchedSys)
+	}
+	msgs := chat["messages"].([]any)
+	if got := msgs[0].(map[string]any)["content"].(string); got != "You are a coding agent, powered by the deepseek-v4.1-flash model." {
+		t.Fatalf("system = %q", got)
+	}
+	if got := msgs[1].(map[string]any)["content"].(string); got != "You are a coding agent powered by the deepseek-v4.1-flash model." {
+		t.Fatalf("user message was modified: %q", got)
+	}
+	if got := msgs[2].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string); got != "You are an assistant, built on Acme." {
+		t.Fatalf("assistant = %q", got)
+	}
+	if got := msgs[3].(map[string]any)["content"].(string); got != "You are an assistant built on Acme." {
+		t.Fatalf("tool message was modified: %q", got)
+	}
+	if changed2, _ := commaPaused(chat); changed2 {
+		t.Fatal("commaPaused was not idempotent")
+	}
+}
+
+func TestSystemAsUserPreservesInstructionsAndContentParts(t *testing.T) {
+	// Default system only -> nothing to move.
+	plain := chatOf(t, `{"messages":[{"role":"system","content":"You are a helpful assistant."},{"role":"user","content":"hi"}]}`)
+	if systemAsUser(plain) {
+		t.Fatal("default system should not be moved")
+	}
+
+	// Multimodal user content + mid-conversation system message.
+	chat := chatOf(t, `{"messages":[
+		{"role":"system","content":"Custom Persona A"},
+		{"role":"system","content":"Custom Persona B"},
+		{"role":"user","content":[{"type":"text","text":"hello"},{"type":"image_url","image_url":{"url":"data:,"}}]},
+		{"role":"assistant","content":"ok"},
+		{"role":"system","content":"mid-turn reminder"}
+	]}`)
+	if !systemAsUser(chat) {
+		t.Fatal("expected custom system messages to move")
+	}
+	msgs := chat["messages"].([]any)
+	if len(msgs) != 4 {
+		t.Fatalf("len(messages) = %d, want 4: %#v", len(msgs), msgs)
+	}
+	if msgs[0].(map[string]any)["role"] != "system" || msgs[0].(map[string]any)["content"] != defaultSystem {
+		t.Fatalf("first message = %#v", msgs[0])
+	}
+	userParts := msgs[1].(map[string]any)["content"].([]any)
+	if len(userParts) != 3 {
+		t.Fatalf("user parts = %#v", userParts)
+	}
+	wantPrefix := "<instructions>\nCustom Persona A\n\nCustom Persona B\n</instructions>"
+	if userParts[0].(map[string]any)["text"] != wantPrefix || userParts[1].(map[string]any)["text"] != "hello" {
+		t.Fatalf("user parts = %#v", userParts)
+	}
+	if msgs[3].(map[string]any)["role"] != "user" || msgs[3].(map[string]any)["content"] != "mid-turn reminder" {
+		t.Fatalf("mid-turn system = %#v", msgs[3])
+	}
+}
+
+func TestClientIdentityDefaultsAndCustomModelHeaders(t *testing.T) {
+	resetPluginState()
+	t.Cleanup(resetPluginState)
+
+	cnSpec, ok := configuredSpec(siteWorkBuddy)
+	if !ok || cnSpec.App != defaultAppVersion || cnSpec.CLI != defaultCLIVersion {
+		t.Fatalf("cn spec = %+v", cnSpec)
+	}
+	aiSpec, ok := configuredSpec(siteWorkBuddyAI)
+	if !ok || aiSpec.App != defaultAIAppVersion || aiSpec.CLI != defaultAICLIVersion {
+		t.Fatalf("ai spec = %+v", aiSpec)
+	}
+
+	h := http.Header{}
+	signHeaders(cnSpec, credential{Site: siteWorkBuddy, Access: "tok", UID: "u"}, h)
+	chatHeaders(cnSpec, "deepseek-v4.1-flash", h)
+	if h.Get("X-Private-Data") != "true" || h.Get("X-Agent-Intent") != "craft" || h.Get("X-Stainless-Package-Version") != openAISDK {
+		t.Fatalf("standard chat headers = %v", h)
+	}
+
+	custom := http.Header{}
+	signHeaders(cnSpec, credential{Site: siteWorkBuddy, Access: "tok", UID: "u"}, custom)
+	chatHeaders(cnSpec, "custom:my-model", custom)
+	if custom.Get("X-Private-Data") != "" || custom.Get("X-Agent-Intent") != "" {
+		t.Fatalf("custom model should omit X-Private-Data and X-Agent-Intent: %v", custom)
+	}
+
+	if err := configure([]byte("app_version: 5.20.0\ncli_version: 2.200.0\n")); err != nil {
+		t.Fatal(err)
+	}
+	cnOver, _ := configuredSpec(siteWorkBuddy)
+	aiOver, _ := configuredSpec(siteWorkBuddyAI)
+	if cnOver.App != "5.20.0" || cnOver.CLI != "2.200.0" || aiOver.App != "5.20.0" || aiOver.CLI != "2.200.0" {
+		t.Fatalf("explicit override did not apply to both builds: cn=%+v ai=%+v", cnOver, aiOver)
+	}
+}
