@@ -1581,6 +1581,204 @@ func TestARefusalOutlivesTheProcess(t *testing.T) {
 	}
 }
 
+func TestDenialsNeverCreateJSONFilesInAuthDir(t *testing.T) {
+	if strings.HasSuffix(strings.ToLower(denialsFileName), ".json") {
+		t.Fatalf("denialsFileName %q must not end in .json", denialsFileName)
+	}
+	resetPluginState()
+	dir := t.TempDir()
+	useTestAuthDir(t, dir)
+
+	one := credential{Site: siteWorkBuddyAI, UID: "user-1"}
+	denyModel(one, "gpt-6-luna", "personal_free_user")
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundState := false
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasSuffix(strings.ToLower(name), ".json") {
+			t.Fatalf("denials persistence created a .json file in auth dir: %s", name)
+		}
+		if name == denialsFileName {
+			foundState = true
+		}
+	}
+	if !foundState {
+		t.Fatalf("expected %s in auth dir", denialsFileName)
+	}
+}
+
+func TestLegacyDenialsFileMigratesAndCleansUp(t *testing.T) {
+	one := credential{Site: siteWorkBuddyAI, UID: "user-1"}
+	accountKey := listingKey(one)
+
+	t.Run("active legacy entries migrate to state file and delete legacy json", func(t *testing.T) {
+		resetPluginState()
+		dir := t.TempDir()
+		useTestAuthDir(t, dir)
+
+		until := time.Now().Add(6 * time.Hour).UTC().Truncate(time.Second)
+		legacy := denialStore{
+			Accounts: map[string]map[string]denialRecord{
+				accountKey: {
+					"gpt-6-luna": {Until: until, UserType: "personal_free_user"},
+				},
+			},
+		}
+		raw, err := json.Marshal(legacy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyPath := filepath.Join(dir, legacyDenialsFileName)
+		if err := os.WriteFile(legacyPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if !modelDenied(one, "gpt-6-luna") {
+			t.Fatal("legacy denial was not loaded")
+		}
+		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+			t.Fatalf("legacy %s still exists after migration (err=%v)", legacyDenialsFileName, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, denialsFileName)); err != nil {
+			t.Fatalf("migrated %s missing: %v", denialsFileName, err)
+		}
+
+		// Clean reload must still see the migrated denial from the new state file.
+		resetPluginState()
+		if !modelDenied(one, "gpt-6-luna") {
+			t.Fatal("migrated denial did not survive reload")
+		}
+	})
+
+	t.Run("expired legacy file is deleted without creating state file", func(t *testing.T) {
+		resetPluginState()
+		dir := t.TempDir()
+		useTestAuthDir(t, dir)
+
+		legacy := denialStore{
+			Accounts: map[string]map[string]denialRecord{
+				accountKey: {
+					"gpt-6-luna": {Until: time.Now().Add(-time.Minute), UserType: "personal_free_user"},
+				},
+			},
+		}
+		raw, err := json.Marshal(legacy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		legacyPath := filepath.Join(dir, legacyDenialsFileName)
+		if err := os.WriteFile(legacyPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if modelDenied(one, "gpt-6-luna") {
+			t.Fatal("expired legacy denial should not be active")
+		}
+		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+			t.Fatalf("expired legacy %s was not removed (err=%v)", legacyDenialsFileName, err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, denialsFileName)); !os.IsNotExist(err) {
+			t.Fatalf("unexpected %s created for expired-only legacy file (err=%v)", denialsFileName, err)
+		}
+	})
+
+	t.Run("corrupt legacy file is deleted without error", func(t *testing.T) {
+		resetPluginState()
+		dir := t.TempDir()
+		useTestAuthDir(t, dir)
+
+		legacyPath := filepath.Join(dir, legacyDenialsFileName)
+		if err := os.WriteFile(legacyPath, []byte("{broken"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if modelDenied(one, "gpt-6-luna") {
+			t.Fatal("corrupt legacy file should not report denied")
+		}
+		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+			t.Fatalf("corrupt legacy %s was not removed (err=%v)", legacyDenialsFileName, err)
+		}
+	})
+
+	t.Run("both state and legacy files merge keeping longer expiry", func(t *testing.T) {
+		resetPluginState()
+		dir := t.TempDir()
+		useTestAuthDir(t, dir)
+
+		shortUntil := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+		longUntil := time.Now().Add(10 * time.Hour).UTC().Truncate(time.Second)
+
+		stateDoc := denialStore{
+			Accounts: map[string]map[string]denialRecord{
+				accountKey: {
+					"model-a": {Until: longUntil, UserType: "free"},
+					"model-b": {Until: shortUntil, UserType: "free"},
+				},
+			},
+		}
+		legacyDoc := denialStore{
+			Accounts: map[string]map[string]denialRecord{
+				accountKey: {
+					"model-a": {Until: shortUntil, UserType: "free"},
+					"model-b": {Until: longUntil, UserType: "free"},
+					"model-c": {Until: longUntil, UserType: "free"},
+				},
+			},
+		}
+		stateRaw, _ := json.Marshal(stateDoc)
+		legacyRaw, _ := json.Marshal(legacyDoc)
+		if err := os.WriteFile(filepath.Join(dir, denialsFileName), stateRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		legacyPath := filepath.Join(dir, legacyDenialsFileName)
+		if err := os.WriteFile(legacyPath, legacyRaw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if !modelDenied(one, "model-a") || !modelDenied(one, "model-b") || !modelDenied(one, "model-c") {
+			t.Fatal("merged denials missing expected models")
+		}
+		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+			t.Fatalf("legacy %s still exists after merge (err=%v)", legacyDenialsFileName, err)
+		}
+		persistedRaw, err := os.ReadFile(filepath.Join(dir, denialsFileName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var persisted denialStore
+		if err := json.Unmarshal(persistedRaw, &persisted); err != nil {
+			t.Fatal(err)
+		}
+		for _, model := range []string{"model-a", "model-b", "model-c"} {
+			if got := persisted.Accounts[accountKey][model].Until; !got.Equal(longUntil) {
+				t.Fatalf("%s until = %v, want %v", model, got, longUntil)
+			}
+		}
+	})
+
+	t.Run("saveDenials removes leftover legacy json", func(t *testing.T) {
+		resetPluginState()
+		dir := t.TempDir()
+		useTestAuthDir(t, dir)
+
+		// Mark already loaded, then drop a stale legacy file to verify saveDenials cleans it up.
+		_ = modelDenied(one, "model-x")
+		legacyPath := filepath.Join(dir, legacyDenialsFileName)
+		if err := os.WriteFile(legacyPath, []byte(`{"accounts":{}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		denyModel(one, "model-x", "free")
+		if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+			t.Fatalf("saveDenials left legacy %s behind (err=%v)", legacyDenialsFileName, err)
+		}
+	})
+}
+
 func TestOfflineModelCannotReturnViaFallback(t *testing.T) {
 	resetPluginState()
 	sender := &fakeSender{reply: func(req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
