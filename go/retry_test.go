@@ -76,26 +76,43 @@ func TestResetHintReadsTheStatedInstant(t *testing.T) {
 	}
 }
 
-// TestClassifyCarriesTheResetAsRetryAfter pins the contract with CPA: a 429 whose
-// message names when the allowance returns must say so in the error, because that
-// number is the cooldown CPA applies to the model. Without it CPA cools from its
-// own one-second backoff and the account is retried long before it is ready.
-func TestClassifyCarriesTheResetAsRetryAfter(t *testing.T) {
-	reset := time.Now().Add(90 * time.Minute).In(beijingZone).Format("2006-01-02 15:04:05")
+// TestClassifyCarriesTheResetIntoCooldownAndReturnsTransientToCPA pins the
+// Path A CPA anti-lockout contract: a 429 whose message names when the
+// allowance returns records that exact deadline in the plugin's per-(auth,model)
+// cooldown state machine (source=upstream_retry_after) while returning a minimal
+// model-scoped transient_rate_limit (RetryAfterSeconds=1, CredentialScoped=false)
+// to CPA so CPA immediately fails over without locking the model in its own long
+// quota/backoff window.
+func TestClassifyCarriesTheResetIntoCooldownAndReturnsTransientToCPA(t *testing.T) {
+	resetPluginState()
+	useTestAuthDir(t, t.TempDir())
+	now := time.Date(2026, 11, 9, 20, 0, 0, 0, beijingZone)
+	cooldownNow = func() time.Time { return now }
+	resetAt := now.Add(90 * time.Minute)
 	body, err := json.Marshal(map[string]any{
 		"code": 14018,
-		"msg":  "usage exceeds frequency limit, your usage will reset at " + reset + " UTC+8",
+		"msg":  "usage exceeds frequency limit, your usage will reset at " + resetAt.In(beijingZone).Format("2006-01-02 15:04:05") + " UTC+8",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = upstreamResponse{credential: testAccount(t), status: http.StatusTooManyRequests}.httpFailure(body)
+	err = upstreamResponse{authID: "wb-1.json", model: "glm-5.3", credential: testAccount(t), status: http.StatusTooManyRequests}.httpFailure(body)
 	var perr *pluginabi.Error
-	if !errors.As(err, &perr) || perr.Code != "rate_limited" || perr.HTTPStatus != http.StatusTooManyRequests {
+	if !errors.As(err, &perr) || perr.Code != pluginabi.ErrorCodeTransientRateLimit || perr.HTTPStatus != http.StatusTooManyRequests {
 		t.Fatalf("err = %#v", err)
 	}
-	if perr.RetryAfterSeconds < 60*89 || perr.RetryAfterSeconds > 60*91 {
-		t.Fatalf("RetryAfterSeconds = %d, want about 90 minutes", perr.RetryAfterSeconds)
+	if perr.RetryAfterSeconds != 1 || perr.CredentialScoped {
+		t.Fatalf("CPA anti-lockout error = %+v, want RetryAfterSeconds=1 CredentialScoped=false", perr)
+	}
+	rec, ok := cooldownRecordFor("wb-1.json", "glm-5.3")
+	if !ok {
+		t.Fatal("expected cooldown record to be stored")
+	}
+	if rec.CooldownSource != cooldownSourceUpstreamRetryAfter || !rec.CooldownUntil.Equal(resetAt.UTC()) {
+		t.Fatalf("cooldown record = %+v, want until=%s source=%s", rec, resetAt.UTC(), cooldownSourceUpstreamRetryAfter)
+	}
+	if !rec.AwaitingPostCooldownReset || rec.StatusCode != http.StatusTooManyRequests || rec.BusinessCode != "14018" {
+		t.Fatalf("cooldown metadata = %+v", rec)
 	}
 }
 
@@ -119,20 +136,33 @@ func TestRetryHintPrefersTheHeader(t *testing.T) {
 	}
 }
 
-// TestClassifyLeavesAnUnstatedResetAlone is the other half of the contract: a 429
-// that names no instant still reaches CPA as one, and invents no deadline.
-func TestClassifyLeavesAnUnstatedResetAlone(t *testing.T) {
+// TestClassifyUnstatedResetAppliesDefault24hAndTransientError pins the fallback
+// half of Path A: a 429 without an upstream reset deadline records a default 24h
+// cooldown (source=default_24h) internally while still returning a minimal 1s
+// transient_rate_limit error to CPA so CPA does not enter its own backoff lock.
+func TestClassifyUnstatedResetAppliesDefault24hAndTransientError(t *testing.T) {
+	resetPluginState()
+	useTestAuthDir(t, t.TempDir())
+	now := time.Date(2026, 11, 9, 20, 0, 0, 0, time.UTC)
+	cooldownNow = func() time.Time { return now }
 	body, err := json.Marshal(map[string]any{"code": 14018, "msg": "usage exceeds frequency limit"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = upstreamResponse{credential: testAccount(t), status: http.StatusTooManyRequests}.httpFailure(body)
+	err = upstreamResponse{authID: "wb-2.json", model: "glm-5.3", credential: testAccount(t), status: http.StatusTooManyRequests}.httpFailure(body)
 	var perr *pluginabi.Error
-	if !errors.As(err, &perr) || perr.HTTPStatus != http.StatusTooManyRequests {
+	if !errors.As(err, &perr) || perr.Code != pluginabi.ErrorCodeTransientRateLimit || perr.HTTPStatus != http.StatusTooManyRequests {
 		t.Fatalf("err = %#v", err)
 	}
-	if perr.RetryAfterSeconds != 0 {
-		t.Fatalf("RetryAfterSeconds = %d, want none", perr.RetryAfterSeconds)
+	if perr.RetryAfterSeconds != 1 || perr.CredentialScoped {
+		t.Fatalf("RetryAfterSeconds=%d CredentialScoped=%v, want 1 and false", perr.RetryAfterSeconds, perr.CredentialScoped)
+	}
+	rec, ok := cooldownRecordFor("wb-2.json", "glm-5.3")
+	if !ok || rec.CooldownSource != cooldownSourceDefault24h || !rec.CooldownUntil.Equal(now.Add(24*time.Hour)) {
+		t.Fatalf("rec = %+v, want default_24h until %s", rec, now.Add(24*time.Hour))
+	}
+	if !rec.AwaitingPostCooldownReset {
+		t.Fatal("expected awaiting_post_cooldown_reset=true")
 	}
 }
 
@@ -244,15 +274,22 @@ func TestNestedErrorMessageTakesPrecedenceOverOuterWrapper(t *testing.T) {
 	}
 
 	// Outer generic "Too Many Requests" must not mask inner 14018 reset deadline.
-	reset := time.Now().Add(90 * time.Minute).In(beijingZone).Format("2006-01-02 15:04:05")
+	now := time.Date(2026, 11, 9, 20, 0, 0, 0, beijingZone)
+	cooldownNow = func() time.Time { return now }
+	resetAt := now.Add(90 * time.Minute)
+	reset := resetAt.In(beijingZone).Format("2006-01-02 15:04:05")
 	rateBody := `{"code":429,"msg":"Too Many Requests","error":{"code":14018,"message":"usage exceeds frequency limit, your usage will reset at ` + reset + ` UTC+8"}}`
-	err := upstreamResponse{credential: account, status: http.StatusTooManyRequests}.httpFailure([]byte(rateBody))
+	err := upstreamResponse{authID: "wb-nested.json", model: "glm-5.3", credential: account, status: http.StatusTooManyRequests}.httpFailure([]byte(rateBody))
 	var rateErr *pluginabi.Error
-	if !errors.As(err, &rateErr) || rateErr.Code != "rate_limited" || rateErr.HTTPStatus != http.StatusTooManyRequests {
+	if !errors.As(err, &rateErr) || rateErr.Code != pluginabi.ErrorCodeTransientRateLimit || rateErr.HTTPStatus != http.StatusTooManyRequests {
 		t.Fatalf("rate limit: got %#v", err)
 	}
-	if rateErr.RetryAfterSeconds < 60*89 || rateErr.RetryAfterSeconds > 60*91 {
-		t.Fatalf("RetryAfterSeconds = %d, want about 90 minutes (message=%q)", rateErr.RetryAfterSeconds, rateErr.Message)
+	if rateErr.RetryAfterSeconds != 1 || rateErr.CredentialScoped {
+		t.Fatalf("rate limit CPA error = %+v, want RetryAfterSeconds=1 CredentialScoped=false", rateErr)
+	}
+	rec, ok := cooldownRecordFor("wb-nested.json", "glm-5.3")
+	if !ok || rec.CooldownSource != cooldownSourceUpstreamRetryAfter || !rec.CooldownUntil.Equal(resetAt.UTC()) {
+		t.Fatalf("nested 14018 cooldown = %+v, want upstream_retry_after until %s (message=%q)", rec, resetAt.UTC(), rateErr.Message)
 	}
 
 	// Outer generic "Bad Request" must not mask inner refusedModel wording.
@@ -308,7 +345,7 @@ func TestClassifyStructuredStreamErrorsOnHTTP200(t *testing.T) {
 			name:       "rate_limit_error",
 			body:       `{"type":"error","error":{"type":"rate_limit_error","message":"too many requests"}}`,
 			wantStatus: http.StatusTooManyRequests,
-			wantCode:   "rate_limited",
+			wantCode:   pluginabi.ErrorCodeTransientRateLimit,
 			wantSubstr: "too many requests",
 		},
 		{
@@ -329,7 +366,7 @@ func TestClassifyStructuredStreamErrorsOnHTTP200(t *testing.T) {
 			name:       "rate_limit_error beats unknown error.code on 200",
 			body:       `{"code":200,"msg":"OK","error":{"type":"rate_limit_error","code":"throttled","message":"too many requests"}}`,
 			wantStatus: http.StatusTooManyRequests,
-			wantCode:   "rate_limited",
+			wantCode:   pluginabi.ErrorCodeTransientRateLimit,
 			wantSubstr: "too many requests",
 		},
 		{
@@ -377,11 +414,11 @@ func TestStructuredErrorTypeDoesNotOverrideNon2xxHTTPStatus(t *testing.T) {
 			wantCode:   "forbidden",
 		},
 		{
-			name:       "429 with invalid_request_error stays 429 rate_limited",
+			name:       "429 with invalid_request_error stays 429 transient_rate_limit",
 			status:     http.StatusTooManyRequests,
 			body:       `{"error":{"type":"invalid_request_error","message":"rate limit hit"}}`,
 			wantStatus: http.StatusTooManyRequests,
-			wantCode:   "rate_limited",
+			wantCode:   pluginabi.ErrorCodeTransientRateLimit,
 		},
 		{
 			name:       "500 with invalid_request_error stays 502 upstream_error",
@@ -395,7 +432,7 @@ func TestStructuredErrorTypeDoesNotOverrideNon2xxHTTPStatus(t *testing.T) {
 			status:     http.StatusBadRequest,
 			body:       `{"code":14018,"msg":"usage exceeds frequency limit"}`,
 			wantStatus: http.StatusTooManyRequests,
-			wantCode:   "rate_limited",
+			wantCode:   pluginabi.ErrorCodeTransientRateLimit,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

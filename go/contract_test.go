@@ -31,7 +31,7 @@ func TestRegistrationContract(t *testing.T) {
 	if meta.Logo != publicAssetBaseURL+pluginLogo {
 		t.Fatalf("logo = %q", meta.Logo)
 	}
-	if len(meta.ConfigFields) != 5 {
+	if len(meta.ConfigFields) != 7 {
 		t.Fatalf("config fields = %+v", meta.ConfigFields)
 	}
 	for _, field := range meta.ConfigFields {
@@ -39,14 +39,18 @@ func TestRegistrationContract(t *testing.T) {
 			t.Fatalf("field %q has no default or description", field.Name)
 		}
 	}
-	var exclude *pluginapi.ConfigField
-	for i := range meta.ConfigFields {
-		if meta.ConfigFields[i].Name == "exclude_models" {
-			exclude = &meta.ConfigFields[i]
-		}
+	fieldsByName := map[string]pluginapi.ConfigField{}
+	for _, field := range meta.ConfigFields {
+		fieldsByName[field.Name] = field
 	}
-	if exclude == nil || exclude.Type != pluginapi.ConfigFieldTypeArray {
+	if exclude, ok := fieldsByName["exclude_models"]; !ok || exclude.Type != pluginapi.ConfigFieldTypeArray {
 		t.Fatalf("exclude_models field = %+v", exclude)
+	}
+	if ch, ok := fieldsByName["cooldown_hours"]; !ok || ch.Type != pluginapi.ConfigFieldTypeInteger || ch.Default != defaultCooldownHours {
+		t.Fatalf("cooldown_hours field = %+v", ch)
+	}
+	if codes, ok := fieldsByName["cooldown_status_codes"]; !ok || codes.Type != pluginapi.ConfigFieldTypeArray || !reflect.DeepEqual(codes.Default, []int{http.StatusTooManyRequests}) {
+		t.Fatalf("cooldown_status_codes field = %+v", codes)
 	}
 	caps := reg["capabilities"].(map[string]any)
 	if caps["executor_input_formats"].([]string)[0] != "openai" || caps["executor_output_formats"].([]string)[0] != "openai" {
@@ -54,6 +58,9 @@ func TestRegistrationContract(t *testing.T) {
 	}
 	if caps["executor_model_scope"] != "oauth" {
 		t.Fatalf("scope = %v", caps["executor_model_scope"])
+	}
+	if caps["scheduler"] != true || caps["scheduler_across_priorities"] != true {
+		t.Fatalf("scheduler capabilities = %v", caps)
 	}
 }
 
