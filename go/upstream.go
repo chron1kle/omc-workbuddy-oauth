@@ -248,6 +248,61 @@ func resetHint(message string, now time.Time) int {
 	return 1
 }
 
+// foldLimitText lowercases and collapses whitespace so upstream wording is
+// matched without depending on case or spacing.
+func foldLimitText(message string) string {
+	return strings.ToLower(strings.Join(strings.Fields(message), " "))
+}
+
+// quotaExhaustedFingerprints are the words that mark a 24h quota exhaustion
+// rather than a transient throttle. Any hit keeps the conservative
+// quota_exhausted classification.
+var quotaExhaustedFingerprints = []string{
+	"usage exceeds frequency limit",
+	"reset at",
+	"quota",
+	"credits",
+}
+
+// isShortRateLimitCooldown applies the positive whitelist that decides whether a
+// cooldown-triggering failure is a short 429 rate limit rather than a 24h quota
+// exhaustion. It returns true only when every condition holds:
+//   - the effective HTTP status is 429;
+//   - the WorkBuddy business code is not 14018 (its frequency-limit code);
+//   - the raw refusal message contains "too many requests" after case folding
+//     and whitespace collapsing, or the structured error code is
+//     rate_limit_error;
+//   - the raw message carries none of the quota-exhaustion fingerprints
+//     (usage exceeds frequency limit / reset at / quota / credits);
+//   - no explicit upstream deadline (Retry-After header or reset instant) reaches
+//     beyond the short rate-limit window.
+//
+// Everything else (14018, explicit reset instants, other cooldown_status_codes
+// such as a custom 503, and unknown 429 bodies) conservatively keeps the legacy
+// quota_exhausted 24h treatment.
+func isShortRateLimitCooldown(effective int, code, rawMessage string, hasUpstreamDeadline bool, upstreamUntil, now time.Time) bool {
+	if effective != http.StatusTooManyRequests {
+		return false
+	}
+	normalizedCode := strings.ToLower(strings.TrimSpace(code))
+	if normalizedCode == "14018" {
+		return false
+	}
+	if hasUpstreamDeadline && upstreamUntil.Sub(now) > rateLimitCooldownDuration() {
+		return false
+	}
+	folded := foldLimitText(rawMessage)
+	for _, marker := range quotaExhaustedFingerprints {
+		if strings.Contains(folded, marker) {
+			return false
+		}
+	}
+	if normalizedCode == "rate_limit_error" {
+		return true
+	}
+	return strings.Contains(folded, "too many requests")
+}
+
 func (r upstreamResponse) classify(reply chunkMetadata) error {
 	c, status := r.credential, r.status
 	site, ok := siteFor(c.Site)
@@ -255,6 +310,10 @@ func (r upstreamResponse) classify(reply chunkMetadata) error {
 		site = siteSpec{Name: "WorkBuddy"}
 	}
 	code, message, requestID := reply.refusal()
+	// rawRefusalMessage keeps the message exactly as the upstream refusal stated
+	// it, before any fallback wording is synthesized below. Cooldown
+	// classification must only trust this raw text.
+	rawRefusalMessage := message
 	switch code {
 	case "11128":
 		// A channel refusal does not invalidate the request for other providers.
@@ -324,7 +383,21 @@ func (r upstreamResponse) classify(reply chunkMetadata) error {
 	if isCooldownStatusCode(effective) {
 		now := cooldownNow()
 		upstreamUntil, hasUpstreamDeadline := retryDeadline(r.headers, message, now)
-		recordModelCooldown(r.authID, r.model, c.Site, effective, code, upstreamUntil, hasUpstreamDeadline, now)
+		reason := cooldownReasonQuotaExhausted
+		if isShortRateLimitCooldown(effective, code, rawRefusalMessage, hasUpstreamDeadline, upstreamUntil, now) {
+			reason = cooldownReasonRateLimit
+		}
+		recordModelCooldownEvent(cooldownEvent{
+			AuthID:              r.authID,
+			Model:               r.model,
+			Site:                c.Site,
+			StatusCode:          effective,
+			BusinessCode:        code,
+			UpstreamUntil:       upstreamUntil,
+			HasUpstreamDeadline: hasUpstreamDeadline,
+			Reason:              reason,
+			Now:                 now,
+		})
 		// CPA anti-lockout: track the full cooldown in the plugin and enforce it
 		// via scheduler.pick, while reporting a minimal model-scoped transient 429
 		// (RetryAfterSeconds=1, CredentialScoped=false) to CPA. CPA takes the

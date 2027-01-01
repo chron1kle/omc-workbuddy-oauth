@@ -21,6 +21,9 @@ const (
 	cooldownStoreVersion             = 1
 	cooldownSourceUpstreamRetryAfter = "upstream_retry_after"
 	cooldownSourceDefault24h         = "default_24h"
+	cooldownSourceShortRateLimit     = "short_rate_limit"
+	cooldownReasonRateLimit          = "rate_limit"
+	cooldownReasonQuotaExhausted     = "quota_exhausted"
 	cooldownIdleRetention            = 30 * 24 * time.Hour
 )
 
@@ -28,6 +31,7 @@ type cooldownRecord struct {
 	Site                      string    `json:"site,omitempty"`
 	CooldownUntil             time.Time `json:"cooldown_until,omitempty"`
 	CooldownSource            string    `json:"cooldown_source,omitempty"`
+	CooldownReason            string    `json:"cooldown_reason,omitempty"`
 	StatusCode                int       `json:"status_code,omitempty"`
 	BusinessCode              string    `json:"business_code,omitempty"`
 	QuotaResetAt              time.Time `json:"quota_reset_at,omitempty"`
@@ -35,6 +39,18 @@ type cooldownRecord struct {
 	LastSuccessAt             time.Time `json:"last_success_at,omitempty"`
 	LastCooldownAt            time.Time `json:"last_cooldown_at,omitempty"`
 	UpdatedAt                 time.Time `json:"updated_at,omitempty"`
+}
+
+// normalizeCooldownReason maps any stored or empty reason onto the two known
+// classes. Records written before cooldown_reason existed (and any empty value)
+// are treated as quota_exhausted, preserving the legacy 24h semantics.
+func normalizeCooldownReason(reason string) string {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case cooldownReasonRateLimit:
+		return cooldownReasonRateLimit
+	default:
+		return cooldownReasonQuotaExhausted
+	}
 }
 
 type cooldownStore struct {
@@ -119,6 +135,7 @@ func mergeCooldownStoreLocked(store cooldownStore, now time.Time) {
 			}
 			rec.Site = normalizeCooldownSite(rec.Site)
 			rec.BusinessCode = sanitizeBusinessCode(rec.BusinessCode)
+			rec.CooldownReason = normalizeCooldownReason(rec.CooldownReason)
 			if cooldowns[authID] == nil {
 				cooldowns[authID] = map[string]cooldownRecord{}
 			}
@@ -244,29 +261,69 @@ func saveCooldowns() {
 	writeCooldownsLocked(path, store)
 }
 
-// recordModelCooldown applies a cooldown transition when upstream returns a
-// status matching cooldown_status_codes:
-//   - Explicit upstream deadline (Retry-After / 14018 reset instant):
-//     syncs cooldown_until monotonically (extends if later, never shortens)
-//     with source="upstream_retry_after".
-//   - No explicit upstream deadline:
-//     if previously not in cooldown, sets cooldown_until = now + cooldown_hours
-//     with source="default_24h"; if already in active cooldown, preserves the
-//     active cooldown deadline unchanged.
-//   - Always sets awaiting_post_cooldown_reset = true.
+// cooldownEvent carries one upstream cooldown transition into the
+// per-(authID, model) state machine.
+type cooldownEvent struct {
+	AuthID              string
+	Model               string
+	Site                string
+	StatusCode          int
+	BusinessCode        string
+	UpstreamUntil       time.Time
+	HasUpstreamDeadline bool
+	Reason              string
+	Now                 time.Time
+}
+
+// recordModelCooldown applies a quota_exhausted cooldown transition (24h
+// fallback or explicit upstream deadline), preserving the legacy signature and
+// semantics for callers and tests.
 func recordModelCooldown(authID, model, site string, statusCode int, businessCode string, upstreamUntil time.Time, hasUpstreamDeadline bool, now time.Time) cooldownRecord {
-	authID = strings.TrimSpace(authID)
-	model = normalizeCooldownModel(model)
+	return recordModelCooldownEvent(cooldownEvent{
+		AuthID:              authID,
+		Model:               model,
+		Site:                site,
+		StatusCode:          statusCode,
+		BusinessCode:        businessCode,
+		UpstreamUntil:       upstreamUntil,
+		HasUpstreamDeadline: hasUpstreamDeadline,
+		Reason:              cooldownReasonQuotaExhausted,
+		Now:                 now,
+	})
+}
+
+// recordModelCooldownEvent applies a cooldown transition when upstream returns a
+// status matching cooldown_status_codes. Two classes are tracked and kept
+// orthogonal to cooldown_source:
+//   - quota_exhausted (the legacy default): an explicit upstream deadline
+//     (Retry-After / 14018 reset instant) syncs cooldown_until monotonically
+//     (extends if later, never shortens) with source="upstream_retry_after";
+//     otherwise cooldown_until = now + cooldown_hours with source="default_24h".
+//     Always sets awaiting_post_cooldown_reset = true.
+//   - rate_limit: a short plain-429 throttle. Uses the short Retry-After
+//     deadline when present (source="upstream_retry_after") or else
+//     now + rate_limit_cooldown_minutes with source="short_rate_limit". Never
+//     sets awaiting_post_cooldown_reset and never touches quota_reset_at.
+//
+// Both classes obey max(existingActiveCooldownUntil, candidateUntil): an active
+// cooldown is never shortened and quota_exhausted is never downgraded to
+// rate_limit; an active rate_limit is upgraded when a quota_exhausted event
+// arrives with a longer deadline.
+func recordModelCooldownEvent(ev cooldownEvent) cooldownRecord {
+	authID := strings.TrimSpace(ev.AuthID)
+	model := normalizeCooldownModel(ev.Model)
 	if authID == "" || model == "" {
 		return cooldownRecord{}
 	}
 	loadCooldowns()
+	now := ev.Now
 	if now.IsZero() {
 		now = cooldownNow()
 	}
 	nowUTC := now.UTC()
-	cleanSite := normalizeCooldownSite(site)
-	cleanCode := sanitizeBusinessCode(businessCode)
+	cleanSite := normalizeCooldownSite(ev.Site)
+	cleanCode := sanitizeBusinessCode(ev.BusinessCode)
+	reason := normalizeCooldownReason(ev.Reason)
 
 	cooldownMu.Lock()
 	if cooldowns[authID] == nil {
@@ -274,20 +331,48 @@ func recordModelCooldown(authID, model, site string, statusCode int, businessCod
 	}
 	rec := cooldowns[authID][model]
 	inCooldown := rec.CooldownUntil.After(nowUTC)
+	existingReason := normalizeCooldownReason(rec.CooldownReason)
 
-	if hasUpstreamDeadline && upstreamUntil.After(nowUTC) {
-		deadline := upstreamUntil.UTC()
-		if !inCooldown || deadline.After(rec.CooldownUntil) {
-			rec.CooldownUntil = deadline
-			rec.CooldownSource = cooldownSourceUpstreamRetryAfter
-		}
-	} else if !inCooldown {
-		rec.CooldownUntil = nowUTC.Add(cooldownDuration())
-		rec.CooldownSource = cooldownSourceDefault24h
+	// Candidate deadline for this event. A rate_limit uses the configured short
+	// window; quota_exhausted falls back to cooldown_hours.
+	var candidateUntil time.Time
+	candidateSource := ""
+	if ev.HasUpstreamDeadline && ev.UpstreamUntil.After(nowUTC) {
+		candidateUntil = ev.UpstreamUntil.UTC()
+		candidateSource = cooldownSourceUpstreamRetryAfter
+	} else if reason == cooldownReasonRateLimit {
+		candidateUntil = nowUTC.Add(rateLimitCooldownDuration())
+		candidateSource = cooldownSourceShortRateLimit
+	} else {
+		candidateUntil = nowUTC.Add(cooldownDuration())
+		candidateSource = cooldownSourceDefault24h
 	}
 
-	rec.AwaitingPostCooldownReset = true
-	rec.StatusCode = statusCode
+	if !inCooldown {
+		if !candidateUntil.IsZero() {
+			rec.CooldownUntil = candidateUntil
+			rec.CooldownSource = candidateSource
+		}
+		rec.CooldownReason = reason
+	} else {
+		// Active cooldown: never shorten, never downgrade quota_exhausted.
+		if candidateUntil.After(rec.CooldownUntil) {
+			rec.CooldownUntil = candidateUntil
+			rec.CooldownSource = candidateSource
+		}
+		if existingReason == cooldownReasonQuotaExhausted || reason == cooldownReasonQuotaExhausted {
+			rec.CooldownReason = cooldownReasonQuotaExhausted
+		} else {
+			rec.CooldownReason = cooldownReasonRateLimit
+		}
+	}
+
+	// Only a quota_exhausted transition arms the post-cooldown quota-reset
+	// tracking; a short rate limit never does and never touches quota_reset_at.
+	if reason == cooldownReasonQuotaExhausted {
+		rec.AwaitingPostCooldownReset = true
+	}
+	rec.StatusCode = ev.StatusCode
 	rec.BusinessCode = cleanCode
 	if cleanSite != "" {
 		rec.Site = cleanSite
@@ -361,9 +446,11 @@ func recordModelSuccess(authID, model, site string, now time.Time) cooldownRecor
 	return rec
 }
 
-// clearModelCooldown manually lifts cooldown_until for a single (authID, model)
-// while preserving awaiting_post_cooldown_reset = true so the next successful
-// call enters Branch A and establishes quota_reset_at = now + cooldown_hours.
+// clearModelCooldown manually lifts cooldown_until for a single (authID, model).
+// Clearing a quota_exhausted cooldown preserves awaiting_post_cooldown_reset =
+// true so the next successful call enters Branch A and establishes
+// quota_reset_at = now + cooldown_hours; clearing a short rate_limit cooldown
+// does NOT arm that flag.
 func clearModelCooldown(authID, model string, now time.Time) (cooldownRecord, bool) {
 	authID = strings.TrimSpace(authID)
 	model = normalizeCooldownModel(model)
@@ -389,9 +476,12 @@ func clearModelCooldown(authID, model string, now time.Time) (cooldownRecord, bo
 	}
 	hadCooldown := !rec.CooldownUntil.IsZero()
 	if hadCooldown {
+		reason := normalizeCooldownReason(rec.CooldownReason)
 		rec.CooldownUntil = time.Time{}
 		rec.CooldownSource = ""
-		rec.AwaitingPostCooldownReset = true
+		if reason == cooldownReasonQuotaExhausted {
+			rec.AwaitingPostCooldownReset = true
+		}
 		rec.UpdatedAt = nowUTC
 		models[model] = rec
 	}

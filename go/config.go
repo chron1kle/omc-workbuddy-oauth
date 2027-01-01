@@ -23,6 +23,11 @@ const (
 	defaultAICLIVersion  = "2.181.0"
 	defaultCooldownHours = 24
 	maxCooldownHours     = 744
+	// defaultRateLimitCooldownMinutes is the fallback window for a short
+	// per-(account, model) 429 rate limit, which is kept distinct from the 24h
+	// quota-exhaustion cooldown. It cannot be disabled with 0.
+	defaultRateLimitCooldownMinutes = 5
+	maxRateLimitCooldownMinutes     = 60
 )
 
 type config struct {
@@ -48,6 +53,11 @@ type config struct {
 	// business codes such as 14018 -> 429) that trigger per-account×model
 	// cooldown. Defaults to [429].
 	CooldownStatusCodes []int `yaml:"cooldown_status_codes"`
+	// RateLimitCooldownMinutes is the short per-account×model cooldown window
+	// applied to a plain 429 rate limit (distinct from the 24h quota-exhaustion
+	// cooldown). Valid range is 1..60; 0 is rejected so short rate limiting
+	// cannot be silently turned off. Defaults to 5.
+	RateLimitCooldownMinutes int `yaml:"rate_limit_cooldown_minutes"`
 
 	appVersionExplicit bool
 	cliVersionExplicit bool
@@ -62,8 +72,9 @@ func defaults() config {
 		MaxConcurrency:      3,
 		AppVersion:          defaultAppVersion,
 		CLIVersion:          defaultCLIVersion,
-		CooldownHours:       defaultCooldownHours,
-		CooldownStatusCodes: []int{http.StatusTooManyRequests},
+		CooldownHours:            defaultCooldownHours,
+		CooldownStatusCodes:      []int{http.StatusTooManyRequests},
+		RateLimitCooldownMinutes: defaultRateLimitCooldownMinutes,
 	}
 }
 
@@ -78,8 +89,9 @@ func configure(raw []byte) error {
 			AppVersion          *string   `yaml:"app_version"`
 			CLIVersion          *string   `yaml:"cli_version"`
 			ExcludeModels       []string  `yaml:"exclude_models"`
-			CooldownHours       *int      `yaml:"cooldown_hours"`
-			CooldownStatusCodes yaml.Node `yaml:"cooldown_status_codes"`
+			CooldownHours            *int      `yaml:"cooldown_hours"`
+			CooldownStatusCodes      yaml.Node `yaml:"cooldown_status_codes"`
+			RateLimitCooldownMinutes *int      `yaml:"rate_limit_cooldown_minutes"`
 		}
 		if err := yaml.Unmarshal(raw, &in); err != nil {
 			return fmt.Errorf("invalid plugin configuration")
@@ -109,6 +121,9 @@ func configure(raw []byte) error {
 			}
 			c.CooldownStatusCodes = codes
 		}
+		if in.RateLimitCooldownMinutes != nil {
+			c.RateLimitCooldownMinutes = *in.RateLimitCooldownMinutes
+		}
 	}
 	c.Site = strings.ToLower(strings.TrimSpace(c.Site))
 	if c.Site == "" {
@@ -122,6 +137,9 @@ func configure(raw []byte) error {
 	}
 	if c.CooldownHours < 1 || c.CooldownHours > maxCooldownHours {
 		return fmt.Errorf("invalid workbuddy plugin configuration: cooldown_hours must be 1-%d", maxCooldownHours)
+	}
+	if c.RateLimitCooldownMinutes < 1 || c.RateLimitCooldownMinutes > maxRateLimitCooldownMinutes {
+		return fmt.Errorf("invalid workbuddy plugin configuration: rate_limit_cooldown_minutes must be 1-%d", maxRateLimitCooldownMinutes)
 	}
 	var err error
 	if c.AppVersion, err = cleanVersion(c.AppVersion, "app_version"); err != nil {
@@ -213,6 +231,24 @@ func cooldownDuration() time.Duration {
 		hours = defaultCooldownHours
 	}
 	return time.Duration(hours) * time.Hour
+}
+
+// configuredRateLimitCooldownMinutes returns the effective short rate-limit
+// window in minutes, falling back to the default when the current value is out
+// of range.
+func configuredRateLimitCooldownMinutes() int {
+	minutes := getConfig().RateLimitCooldownMinutes
+	if minutes < 1 || minutes > maxRateLimitCooldownMinutes {
+		return defaultRateLimitCooldownMinutes
+	}
+	return minutes
+}
+
+// rateLimitCooldownDuration is the short per-(account, model) 429 rate-limit
+// window. It is deliberately much shorter than the 24h quota-exhaustion
+// window so a transient throttle does not remove an account for a day.
+func rateLimitCooldownDuration() time.Duration {
+	return time.Duration(configuredRateLimitCooldownMinutes()) * time.Minute
 }
 
 func configuredCooldownStatusCodes() []int {

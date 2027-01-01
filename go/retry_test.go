@@ -187,6 +187,198 @@ func TestFrequencyLimitStaysModelScoped(t *testing.T) {
 	}
 }
 
+// TestClassifyShortRateLimitVsQuotaExhausted pins the positive whitelist that
+// separates a short 429 throttle (rate_limit, usually 5 minutes) from a 24h
+// quota_exhausted cooldown, and the conservative fallback for ambiguous cases.
+func TestClassifyShortRateLimitVsQuotaExhausted(t *testing.T) {
+	resetPluginState()
+	useTestAuthDir(t, t.TempDir())
+	now := time.Date(2026, 12, 31, 20, 0, 0, 0, time.UTC)
+	cooldownNow = func() time.Time { return now }
+	if err := configure([]byte("rate_limit_cooldown_minutes: 5\ncooldown_status_codes: [429, 503]\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name        string
+		status      int
+		headers     http.Header
+		body        string
+		wantReason  string
+		wantUntil   time.Time
+		wantSource  string
+		wantAwaiting bool
+	}{
+		{
+			name:       "plain too many requests is short rate limit",
+			status:     429,
+			body:       `{"msg":"Too Many   Requests"}`,
+			wantReason: cooldownReasonRateLimit,
+			wantUntil:  now.Add(5 * time.Minute),
+			wantSource: cooldownSourceShortRateLimit,
+		},
+		{
+			name:       "structured rate_limit_error is short rate limit",
+			status:     200,
+			body:       `{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`,
+			wantReason: cooldownReasonRateLimit,
+			wantUntil:  now.Add(5 * time.Minute),
+			wantSource: cooldownSourceShortRateLimit,
+		},
+		{
+			name:       "short Retry-After header wins and stays rate limit without awaiting",
+			status:     429,
+			headers:    http.Header{"Retry-After": {"120"}},
+			body:       `{"msg":"Too Many Requests"}`,
+			wantReason: cooldownReasonRateLimit,
+			wantUntil:  now.Add(2 * time.Minute),
+			wantSource: cooldownSourceUpstreamRetryAfter,
+		},
+		{
+			name:       "long Retry-After header conservatively falls back to 24h quota",
+			status:     429,
+			headers:    http.Header{"Retry-After": {"3600"}},
+			body:       `{"msg":"Too Many Requests"}`,
+			wantReason: cooldownReasonQuotaExhausted,
+			wantUntil:  now.Add(3600 * time.Second),
+			wantSource: cooldownSourceUpstreamRetryAfter,
+			wantAwaiting: true,
+		},
+		{
+			name:       "14018 stays quota exhausted even with too many requests wrapper",
+			status:     429,
+			body:       `{"code":14018,"msg":"Too Many Requests"}`,
+			wantReason: cooldownReasonQuotaExhausted,
+			wantUntil:  now.Add(24 * time.Hour),
+			wantSource: cooldownSourceDefault24h,
+			wantAwaiting: true,
+		},
+		{
+			name:       "usage exceeds frequency limit fingerprint stays quota exhausted",
+			status:     429,
+			body:       `{"msg":"Too Many Requests: usage exceeds frequency limit"}`,
+			wantReason: cooldownReasonQuotaExhausted,
+			wantUntil:  now.Add(24 * time.Hour),
+			wantSource: cooldownSourceDefault24h,
+			wantAwaiting: true,
+		},
+		{
+			name:       "reset at fingerprint stays quota exhausted",
+			status:     429,
+			body:       `{"msg":"Too Many Requests, will reset at some time"}`,
+			wantReason: cooldownReasonQuotaExhausted,
+			wantUntil:  now.Add(24 * time.Hour),
+			wantSource: cooldownSourceDefault24h,
+			wantAwaiting: true,
+		},
+		{
+			name:       "quota fingerprint stays quota exhausted",
+			status:     429,
+			body:       `{"msg":"Too Many Requests: quota exhausted"}`,
+			wantReason: cooldownReasonQuotaExhausted,
+			wantUntil:  now.Add(24 * time.Hour),
+			wantSource: cooldownSourceDefault24h,
+			wantAwaiting: true,
+		},
+		{
+			name:       "credits fingerprint stays quota exhausted",
+			status:     429,
+			body:       `{"msg":"Too Many Requests: no credits left"}`,
+			wantReason: cooldownReasonQuotaExhausted,
+			wantUntil:  now.Add(24 * time.Hour),
+			wantSource: cooldownSourceDefault24h,
+			wantAwaiting: true,
+		},
+		{
+			name:       "unknown 429 body stays quota exhausted",
+			status:     429,
+			body:       `{"msg":"slow down"}`,
+			wantReason: cooldownReasonQuotaExhausted,
+			wantUntil:  now.Add(24 * time.Hour),
+			wantSource: cooldownSourceDefault24h,
+			wantAwaiting: true,
+		},
+		{
+			name:       "custom 503 stays quota exhausted",
+			status:     503,
+			body:       `{"error":{"type":"rate_limit_error","message":"too many requests"}}`,
+			wantReason: cooldownReasonQuotaExhausted,
+			wantUntil:  now.Add(24 * time.Hour),
+			wantSource: cooldownSourceDefault24h,
+			wantAwaiting: true,
+		},
+		{
+			name:       "wrapped site prefix must never trigger short whitelist",
+			status:     429,
+			body:       `{"code":14018,"msg":"WorkBuddy is limiting this model: too many requests"}`,
+			wantReason: cooldownReasonQuotaExhausted,
+			wantUntil:  now.Add(24 * time.Hour),
+			wantSource: cooldownSourceDefault24h,
+			wantAwaiting: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			useTestAuthDir(t, t.TempDir())
+			resetCooldownState()
+			cooldownNow = func() time.Time { return now }
+			err := upstreamResponse{
+				authID: "wb-classify.json", model: "glm-5.3",
+				credential: testAccount(t), status: tc.status, headers: tc.headers,
+			}.httpFailure([]byte(tc.body))
+			var perr *pluginabi.Error
+			if !errors.As(err, &perr) || perr.Code != pluginabi.ErrorCodeTransientRateLimit || perr.HTTPStatus != http.StatusTooManyRequests || perr.RetryAfterSeconds != 1 || perr.CredentialScoped {
+				t.Fatalf("CPA error = %#v, want transient_rate_limit 429 1s non-credential-scoped", err)
+			}
+			rec, ok := cooldownRecordFor("wb-classify.json", "glm-5.3")
+			if !ok {
+				t.Fatal("expected cooldown record")
+			}
+			if rec.CooldownReason != tc.wantReason || rec.CooldownSource != tc.wantSource || !rec.CooldownUntil.Equal(tc.wantUntil) {
+				t.Fatalf("record = %+v, want reason=%s source=%s until=%s", rec, tc.wantReason, tc.wantSource, tc.wantUntil)
+			}
+			if rec.AwaitingPostCooldownReset != tc.wantAwaiting || !rec.QuotaResetAt.IsZero() {
+				t.Fatalf("awaiting/quota_reset_at = %v/%s, want awaiting=%v zero quota_reset_at", rec.AwaitingPostCooldownReset, rec.QuotaResetAt, tc.wantAwaiting)
+			}
+		})
+	}
+}
+
+// TestShortRateLimitDoesNotChangeQuotaResetAt pins the end-to-end invariant
+// that a short rate limit after a real 2xx success leaves the 24h quota reset
+// window untouched. Must run before TestStructuredErrorTypeDoesNotOverrideNon2xxHTTPStatus.
+func TestShortRateLimitDoesNotChangeQuotaResetAt(t *testing.T) {
+	resetPluginState()
+	useTestAuthDir(t, t.TempDir())
+	now := time.Date(2026, 12, 31, 21, 0, 0, 0, time.UTC)
+	cooldownNow = func() time.Time { return now }
+
+	recordModelCooldown("wb-rl.json", "glm-5.3", siteWorkBuddy, 429, "14018", now.Add(time.Hour), true, now)
+	clearModelCooldown("wb-rl.json", "glm-5.3", now)
+	recordModelSuccess("wb-rl.json", "glm-5.3", siteWorkBuddy, now)
+	rec, _ := cooldownRecordFor("wb-rl.json", "glm-5.3")
+	if rec.QuotaResetAt.IsZero() || rec.AwaitingPostCooldownReset {
+		t.Fatalf("initial quota window = %+v", rec)
+	}
+	wantReset := rec.QuotaResetAt
+	now = now.Add(time.Minute)
+	err := upstreamResponse{
+		authID: "wb-rl.json", model: "glm-5.3", credential: testAccount(t), status: http.StatusTooManyRequests,
+	}.httpFailure([]byte(`{"msg":"Too Many Requests"}`))
+	var perr *pluginabi.Error
+	if !errors.As(err, &perr) {
+		t.Fatalf("err = %#v", err)
+	}
+	rec, _ = cooldownRecordFor("wb-rl.json", "glm-5.3")
+	if rec.CooldownReason != cooldownReasonRateLimit || !rec.CooldownUntil.Equal(now.Add(5*time.Minute)) {
+		t.Fatalf("short rate limit record = %+v", rec)
+	}
+	if !rec.QuotaResetAt.Equal(wantReset) || rec.AwaitingPostCooldownReset {
+		t.Fatalf("quota_reset_at changed or awaiting armed: %+v", rec)
+	}
+}
+
 // testAccount is the credential a classification test reports against.
 func testAccount(t *testing.T) credential {
 	t.Helper()

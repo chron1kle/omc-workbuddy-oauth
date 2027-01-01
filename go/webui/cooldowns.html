@@ -164,6 +164,7 @@
 
     input[type="text"],
     input[type="password"],
+    input[type="number"],
     select {
       font-family: inherit;
       font-size: 13px;
@@ -177,6 +178,49 @@
     input:focus, select:focus {
       border-color: var(--accent);
     }
+
+    .policy-panel {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+      padding: 12px 14px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+    .policy-title {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 8px;
+    }
+    .policy-title strong {
+      font-size: 13px;
+    }
+    .policy-hint {
+      color: var(--text-muted);
+      font-size: 12px;
+    }
+    .policy-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+    }
+    .policy-unit {
+      color: var(--text-muted);
+      font-size: 12px;
+    }
+    .policy-status {
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .policy-status.ok { color: #6ee7b7; }
+    .policy-status.err { color: #fca5a5; }
 
     .stats-grid {
       display: grid;
@@ -330,6 +374,7 @@
       letter-spacing: 0.02em;
     }
     .countdown.cooling { color: #f87171; }
+    .countdown.short { color: #fbbf24; }
     .countdown.resetting { color: #38bdf8; }
     .countdown.idle { color: var(--text-muted); font-size: 13px; font-weight: 500; }
 
@@ -488,6 +533,20 @@
         <div class="stat-label">当前冷却策略</div>
         <div class="stat-value ok" id="statWindow">24h</div>
         <div class="stat-sub" id="statCodesSub">触发状态码：429</div>
+        <div class="stat-sub" id="statShortSub">短期限流窗口：5 分钟</div>
+      </div>
+    </div>
+
+    <div class="policy-panel" id="policyPanel">
+      <div class="policy-title">
+        <strong>短期限流冷却时长配置</strong>
+        <span class="policy-hint" id="rateLimitWindowLabel">当前：5 分钟（1~60）</span>
+      </div>
+      <div class="policy-controls">
+        <input type="number" id="rateLimitMinutesInput" min="1" max="60" step="1" value="5" style="width: 96px;" />
+        <span class="policy-unit">分钟</span>
+        <button type="button" class="primary" id="saveRateLimitBtn">保存</button>
+        <span class="policy-status" id="rateLimitSaveStatus"></span>
       </div>
     </div>
 
@@ -495,6 +554,8 @@
       <div class="filter-tabs" id="filterTabs">
         <button type="button" class="tab-btn active" data-filter="all">全部</button>
         <button type="button" class="tab-btn" data-filter="cooling">冷却中</button>
+        <button type="button" class="tab-btn" data-filter="rate_limit">短期限流</button>
+        <button type="button" class="tab-btn" data-filter="quota">额度耗尽</button>
         <button type="button" class="tab-btn" data-filter="awaiting">待首调重置</button>
         <button type="button" class="tab-btn" data-filter="tracking">额度倒计时</button>
         <button type="button" class="tab-btn" data-filter="healthy">正常</button>
@@ -542,7 +603,7 @@
   <div class="modal-backdrop" id="confirmModal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <div class="modal">
       <h2 id="modalTitle">确认解除单模型冷却？</h2>
-      <p>解除后，该账号下的此模型将立即从调度排除列表中移除并恢复路由；同时会保留“待冷却后首次成功”标记，下一次成功调用将自动开始新一轮额度重置倒计时。</p>
+      <p id="modalDescription">解除后，该账号下的此模型将立即从调度排除列表中移除并恢复路由；同时会保留“待冷却后首次成功”标记，下一次成功调用将自动开始新一轮额度重置倒计时。</p>
       <div class="modal-detail" id="modalDetail"></div>
       <div class="modal-actions">
         <button type="button" id="modalCancelBtn">取消</button>
@@ -561,6 +622,11 @@
       const TICK_INTERVAL_MS = 1000;
       const MANUAL_KEY_STORAGE = 'workbuddy_cooldowns_manual_key';
       const MANUAL_BASE_STORAGE = 'workbuddy_cooldowns_manual_base';
+      const PLUGIN_CONFIG_ID = 'omc-workbuddy-oauth';
+      const V0_MANAGEMENT_BASE = '/v0/management';
+      const V8_MANAGEMENT_BASE = '/v8/management';
+      const MODAL_DESC_QUOTA = '解除后，该账号下的此模型将立即从调度排除列表中移除并恢复路由；同时会保留“待冷却后首次成功”标记，下一次成功调用将自动开始新一轮额度重置倒计时。';
+      const MODAL_DESC_RATE_LIMIT = '解除后，该账号下的此模型将立即从调度排除列表中移除并恢复路由；本次仅解除当前短期限流，不会置位“待冷却后首次成功”标记，也不影响 24h 额度重置倒计时。';
 
       const state = {
         data: null,
@@ -572,7 +638,8 @@
         inFlight: false,
         lastRejectedKey: '',
         pendingClear: null,
-        zeroRefreshTimer: null
+        zeroRefreshTimer: null,
+        rateLimitDirty: false
       };
 
       const el = {
@@ -594,12 +661,18 @@
         statEntriesSub: document.getElementById('statEntriesSub'),
         statWindow: document.getElementById('statWindow'),
         statCodesSub: document.getElementById('statCodesSub'),
+        statShortSub: document.getElementById('statShortSub'),
+        rateLimitWindowLabel: document.getElementById('rateLimitWindowLabel'),
+        rateLimitMinutesInput: document.getElementById('rateLimitMinutesInput'),
+        saveRateLimitBtn: document.getElementById('saveRateLimitBtn'),
+        rateLimitSaveStatus: document.getElementById('rateLimitSaveStatus'),
         filterTabs: document.getElementById('filterTabs'),
         accountFilter: document.getElementById('accountFilter'),
         searchInput: document.getElementById('searchInput'),
         tableBody: document.getElementById('tableBody'),
         offsetInfo: document.getElementById('offsetInfo'),
         confirmModal: document.getElementById('confirmModal'),
+        modalDescription: document.getElementById('modalDescription'),
         modalDetail: document.getElementById('modalDetail'),
         modalCancelBtn: document.getElementById('modalCancelBtn'),
         modalConfirmBtn: document.getElementById('modalConfirmBtn'),
@@ -736,7 +809,22 @@
         el.syncText.textContent = text;
       }
 
-      async function apiRequest(subpath, method, payload) {
+      function buildManagementURL(apiBase, managementPrefix, subpath) {
+        const base = (apiBase || '').replace(/\/+$/, '');
+        // Strip any management prefix already present in apiBase to avoid double prefixing.
+        const origin = base.replace(/\/(?:v[0-9]+)\/management\/?$/i, '');
+        return origin + managementPrefix + subpath;
+      }
+
+      function readETag(headers) {
+        if (!headers) return '';
+        if (typeof headers.get === 'function') {
+          return headers.get('ETag') || headers.get('etag') || '';
+        }
+        return headers.ETag || headers.etag || headers['Etag'] || '';
+      }
+
+      async function apiRequestRaw(subpath, method, payload, basePath, extraHeaders) {
         const ctx = resolveAuthContext();
         if (!ctx.key) {
           el.authPanel.classList.add('visible');
@@ -747,11 +835,18 @@
           throw new Error('当前管理密钥已被服务端拒绝（401/403），请更新密钥后重试。');
         }
 
-        const url = (ctx.apiBase || '') + '/v0/management' + subpath;
+        const url = buildManagementURL(ctx.apiBase, basePath || V0_MANAGEMENT_BASE, subpath);
         const headers = {
           'Authorization': 'Bearer ' + ctx.key,
           'X-Management-Key': ctx.key
         };
+        if (extraHeaders) {
+          for (const name of Object.keys(extraHeaders)) {
+            if (extraHeaders[name] !== undefined && extraHeaders[name] !== null && extraHeaders[name] !== '') {
+              headers[name] = extraHeaders[name];
+            }
+          }
+        }
         const opts = {
           method: method || 'GET',
           headers: headers,
@@ -779,12 +874,20 @@
           el.authPanel.classList.add('visible');
           throw new Error('管理密钥鉴权失败（HTTP ' + resp.status + '），已暂停自动轮询以防触发安全封禁。');
         }
+        state.lastRejectedKey = '';
+        if (resp.status === 412) {
+          throw new Error('配置已被其他会话修改（HTTP 412），请刷新后重试保存。');
+        }
         if (!resp.ok) {
           const msg = (data && (data.error || data.message)) || ('请求失败（HTTP ' + resp.status + '）');
           throw new Error(msg);
         }
-        state.lastRejectedKey = '';
-        return data;
+        return { status: resp.status, ok: resp.ok, data: data, headers: resp.headers };
+      }
+
+      async function apiRequest(subpath, method, payload, basePath, extraHeaders) {
+        const result = await apiRequestRaw(subpath, method, payload, basePath, extraHeaders);
+        return result.data;
       }
 
       function updateServerClock(serverTimeISO) {
@@ -806,6 +909,32 @@
         return 'healthy';
       }
 
+      function itemReason(item) {
+        return item && item.cooldown_reason === 'rate_limit' ? 'rate_limit' : 'quota_exhausted';
+      }
+
+      function reasonLabel(reason) {
+        return reason === 'rate_limit' ? '短期限流' : '额度耗尽';
+      }
+
+      function unwrapPluginConfig(data) {
+        if (data && typeof data === 'object' && !Array.isArray(data)) {
+          if (data.config && typeof data.config === 'object' && !Array.isArray(data.config)) {
+            return data.config;
+          }
+          if (data.data && typeof data.data === 'object' && data.data.config && typeof data.data.config === 'object' && !Array.isArray(data.data.config)) {
+            return data.data.config;
+          }
+          return data;
+        }
+        return {};
+      }
+
+      function setRateLimitSaveStatus(kind, text) {
+        el.rateLimitSaveStatus.className = 'policy-status' + (kind ? ' ' + kind : '');
+        el.rateLimitSaveStatus.textContent = text || '';
+      }
+
       function siteLabel(site) {
         if (site === 'workbuddy-ai') return 'WorkBuddy AI';
         if (site === 'workbuddy') return 'WorkBuddy';
@@ -815,6 +944,7 @@
       function sourceLabel(source) {
         if (source === 'upstream_retry_after') return '上游精确解冻';
         if (source === 'default_24h') return '默认冷却窗口';
+        if (source === 'short_rate_limit') return '短期限流窗口';
         return source || '未知来源';
       }
 
@@ -859,6 +989,14 @@
           ? cfg.cooldown_status_codes.join(', ')
           : '已禁用';
         el.statCodesSub.textContent = '触发状态码：' + codes;
+        const shortMinutes = Number.isFinite(Number(cfg.rate_limit_cooldown_minutes))
+          ? Number(cfg.rate_limit_cooldown_minutes)
+          : 5;
+        el.statShortSub.textContent = '短期限流窗口：' + shortMinutes + ' 分钟';
+        el.rateLimitWindowLabel.textContent = '当前：' + shortMinutes + ' 分钟（1~60）';
+        if (!state.rateLimitDirty && document.activeElement !== el.rateLimitMinutesInput) {
+          el.rateLimitMinutesInput.value = String(shortMinutes);
+        }
       }
 
       function renderTable() {
@@ -871,7 +1009,14 @@
 
         const filtered = items.filter(function (item) {
           const st = itemStatus(item, nowMs);
-          if (state.filter !== 'all' && st !== state.filter) return false;
+          const reason = itemReason(item);
+          if (state.filter === 'rate_limit') {
+            if (st !== 'cooling' || reason !== 'rate_limit') return false;
+          } else if (state.filter === 'quota') {
+            if (st !== 'cooling' || reason !== 'quota_exhausted') return false;
+          } else if (state.filter !== 'all' && st !== state.filter) {
+            return false;
+          }
           if (state.accountFilter && item.auth_id !== state.accountFilter) return false;
           if (q) {
             const hay = [
@@ -881,6 +1026,7 @@
               item.model,
               item.business_code,
               item.cooldown_source,
+              item.cooldown_reason,
               item.status_code ? String(item.status_code) : ''
             ].join(' ').toLowerCase();
             if (hay.indexOf(q) === -1) return false;
@@ -903,13 +1049,18 @@
 
         const rows = filtered.map(function (item) {
           const st = itemStatus(item, nowMs);
+          const reason = itemReason(item);
           const coolMs = item.cooldown_until ? Date.parse(item.cooldown_until) - nowMs : 0;
           const isCooling = Number.isFinite(coolMs) && coolMs > 0;
           const resetMs = item.quota_reset_at ? Date.parse(item.quota_reset_at) - nowMs : 0;
           const isResetTracking = Number.isFinite(resetMs) && resetMs > 0;
 
           let statusBadge = '<span class="badge ok">正常</span>';
-          if (st === 'cooling') statusBadge = '<span class="badge danger">冷却中</span>';
+          if (st === 'cooling') {
+            statusBadge = reason === 'rate_limit'
+              ? '<span class="badge warn">短期限流</span>'
+              : '<span class="badge danger">额度耗尽</span>';
+          }
           else if (st === 'awaiting') statusBadge = '<span class="badge warn">待解冻首调</span>';
           else if (st === 'tracking') statusBadge = '<span class="badge info">额度窗口追踪中</span>';
 
@@ -923,8 +1074,9 @@
             if (item.business_code) {
               tags.push('<span class="badge warn">code ' + escapeHtml(item.business_code) + '</span>');
             }
+            tags.push('<span class="badge ' + (reason === 'rate_limit' ? 'warn' : 'danger') + '">' + escapeHtml(reasonLabel(reason)) + '</span>');
             cooldownHtml =
-              '<div class="countdown cooling" data-countdown-until="' + escapeHtml(item.cooldown_until) + '" data-countdown-kind="cooldown" data-was-active="1">' +
+              '<div class="countdown ' + (reason === 'rate_limit' ? 'short' : 'cooling') + '" data-countdown-until="' + escapeHtml(item.cooldown_until) + '" data-countdown-kind="cooldown" data-was-active="1">' +
               escapeHtml(formatDuration(coolMs)) + '</div>' +
               '<div class="sub-line">解冻：' + escapeHtml(formatTimestamp(item.cooldown_until)) + '</div>' +
               '<div class="meta-tags">' + tags.join('') + '</div>';
@@ -940,10 +1092,13 @@
               '<div class="countdown resetting" data-countdown-until="' + escapeHtml(item.quota_reset_at) + '" data-countdown-kind="quota" data-was-active="1">' +
               escapeHtml(formatDuration(resetMs)) + '</div>' +
               '<div class="sub-line">预计重置：' + escapeHtml(formatTimestamp(item.quota_reset_at)) + '</div>';
-          } else if (item.awaiting_post_cooldown_reset) {
+          } else if (item.awaiting_post_cooldown_reset && reason !== 'rate_limit') {
             quotaHtml =
               '<span class="badge warn">待冷却后首次成功触发</span>' +
               '<div class="sub-line">首次成功调用将重置为 +' + escapeHtml((data.config && data.config.cooldown_hours) || 24) + 'h</div>';
+          } else if (item.awaiting_post_cooldown_reset && reason === 'rate_limit') {
+            quotaHtml =
+              '<span class="badge neutral">短期限流不影响额度窗口</span>';
           } else if (item.quota_reset_at) {
             quotaHtml =
               '<div class="countdown idle">已到达重置点</div>' +
@@ -954,7 +1109,8 @@
           const siteTag = '<span class="badge neutral">' + escapeHtml(siteLabel(item.site)) + '</span>';
           const actionBtn = isCooling
             ? '<button type="button" class="danger-btn" data-action="clear" data-auth-id="' + escapeHtml(item.auth_id) +
-              '" data-model="' + escapeHtml(item.model) + '" data-label="' + escapeHtml(displayLabel) + '">解除冷却</button>'
+              '" data-model="' + escapeHtml(item.model) + '" data-label="' + escapeHtml(displayLabel) +
+              '" data-reason="' + escapeHtml(reason) + '">解除冷却</button>'
             : '<button type="button" disabled>无需解封</button>';
 
           return '<tr>' +
@@ -1020,7 +1176,7 @@
           setSyncStatus('warn', '同步中…');
         }
         try {
-          const data = await apiRequest('/workbuddy/cooldowns', 'GET');
+          const data = await apiRequest('/workbuddy/cooldowns', 'GET', undefined, V0_MANAGEMENT_BASE);
           state.data = data;
           updateServerClock(data.server_time);
           setErrorBanner('');
@@ -1038,8 +1194,10 @@
         }
       }
 
-      function openConfirmModal(authId, model, label) {
-        state.pendingClear = { auth_id: authId, model: model, label: label };
+      function openConfirmModal(authId, model, label, reason) {
+        const clearReason = reason === 'rate_limit' ? 'rate_limit' : 'quota_exhausted';
+        state.pendingClear = { auth_id: authId, model: model, label: label, reason: clearReason };
+        el.modalDescription.textContent = clearReason === 'rate_limit' ? MODAL_DESC_RATE_LIMIT : MODAL_DESC_QUOTA;
         el.modalDetail.innerHTML =
           '<div><strong>账号：</strong>' + escapeHtml(label) + '</div>' +
           '<div><strong>Auth ID：</strong><span class="mono">' + escapeHtml(authId) + '</span></div>' +
@@ -1060,7 +1218,7 @@
           const res = await apiRequest('/workbuddy/cooldowns/clear', 'POST', {
             auth_id: target.auth_id,
             model: target.model
-          });
+          }, V0_MANAGEMENT_BASE);
           if (res && res.server_time) {
             updateServerClock(res.server_time);
           }
@@ -1078,9 +1236,45 @@
         }
       }
 
+      async function saveRateLimitMinutes() {
+        const raw = String(el.rateLimitMinutesInput.value || '').trim();
+        const minutes = Number(raw);
+        if (!raw || !Number.isInteger(minutes) || minutes < 1 || minutes > 60) {
+          setRateLimitSaveStatus('err', '请输入 1~60 的整数分钟数');
+          return;
+        }
+        el.saveRateLimitBtn.disabled = true;
+        setRateLimitSaveStatus('', '正在读取当前插件配置…');
+        try {
+          const configPath = '/config/plugins/configs/' + encodeURIComponent(PLUGIN_CONFIG_ID);
+          const currentResp = await apiRequestRaw(configPath, 'GET', undefined, V8_MANAGEMENT_BASE);
+          const current = currentResp.data;
+          const etag = readETag(currentResp.headers);
+          const putHeaders = etag ? { 'If-Match': etag } : null;
+          const merged = Object.assign({}, unwrapPluginConfig(current), {
+            rate_limit_cooldown_minutes: minutes
+          });
+          await apiRequestRaw(configPath, 'PUT', merged, V8_MANAGEMENT_BASE, putHeaders);
+          state.rateLimitDirty = false;
+          setRateLimitSaveStatus('ok', '已保存为 ' + minutes + ' 分钟（仅对后续新触发的短期限流生效）');
+          showToast('短期限流冷却时长已更新为 ' + minutes + ' 分钟', 'ok');
+          await loadCooldowns({ silent: true });
+        } catch (err) {
+          setRateLimitSaveStatus('err', err && err.message ? err.message : '保存失败');
+        } finally {
+          el.saveRateLimitBtn.disabled = false;
+        }
+      }
+
       el.toggleAuthBtn.addEventListener('click', function () {
         el.authPanel.classList.toggle('visible');
       });
+
+      el.rateLimitMinutesInput.addEventListener('input', function () {
+        state.rateLimitDirty = true;
+        setRateLimitSaveStatus('', '');
+      });
+      el.saveRateLimitBtn.addEventListener('click', saveRateLimitMinutes);
 
       el.saveKeyBtn.addEventListener('click', function () {
         const key = el.manualKeyInput.value.trim();
@@ -1138,7 +1332,8 @@
         openConfirmModal(
           btn.getAttribute('data-auth-id') || '',
           btn.getAttribute('data-model') || '',
-          btn.getAttribute('data-label') || ''
+          btn.getAttribute('data-label') || '',
+          btn.getAttribute('data-reason') || ''
         );
       });
 

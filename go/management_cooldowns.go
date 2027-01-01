@@ -259,6 +259,7 @@ type cooldownItemView struct {
 	CooldownUntil              *string `json:"cooldown_until"`
 	CooldownRemainingSeconds   int     `json:"cooldown_remaining_seconds"`
 	CooldownSource             string  `json:"cooldown_source,omitempty"`
+	CooldownReason             string  `json:"cooldown_reason"`
 	StatusCode                 int     `json:"status_code,omitempty"`
 	BusinessCode               string  `json:"business_code,omitempty"`
 	QuotaResetAt               *string `json:"quota_reset_at"`
@@ -270,8 +271,9 @@ type cooldownItemView struct {
 }
 
 type cooldownConfigView struct {
-	CooldownHours       int   `json:"cooldown_hours"`
-	CooldownStatusCodes []int `json:"cooldown_status_codes"`
+	CooldownHours            int   `json:"cooldown_hours"`
+	CooldownStatusCodes      []int `json:"cooldown_status_codes"`
+	RateLimitCooldownMinutes int   `json:"rate_limit_cooldown_minutes"`
 }
 
 type cooldownSummaryView struct {
@@ -339,6 +341,7 @@ func buildCooldownItemView(authID, model string, rec cooldownRecord, acct *coold
 		CooldownUntil:              cooldownUntilPtr,
 		CooldownRemainingSeconds:   remainingSeconds(rec.CooldownUntil, now),
 		CooldownSource:             cooldownSource,
+		CooldownReason:             normalizeCooldownReason(rec.CooldownReason),
 		StatusCode:                 rec.StatusCode,
 		BusinessCode:               rec.BusinessCode,
 		QuotaResetAt:               formatRFC3339Ptr(rec.QuotaResetAt),
@@ -480,8 +483,9 @@ func handleGetCooldowns(callbackID string) pluginapi.ManagementResponse {
 	return jsonManagementResponse(http.StatusOK, cooldownListResponse{
 		ServerTime: now.Format(time.RFC3339),
 		Config: cooldownConfigView{
-			CooldownHours:       cfg.CooldownHours,
-			CooldownStatusCodes: configuredCooldownStatusCodes(),
+			CooldownHours:            cfg.CooldownHours,
+			CooldownStatusCodes:      configuredCooldownStatusCodes(),
+			RateLimitCooldownMinutes: configuredRateLimitCooldownMinutes(),
 		},
 		Summary:  summary,
 		Accounts: accounts,
@@ -514,6 +518,7 @@ func handleClearCooldown(req pluginapi.ManagementRequest) pluginapi.ManagementRe
 		"cleared":                      cleared,
 		"auth_id":                      authID,
 		"model":                        model,
+		"cooldown_reason":              normalizeCooldownReason(rec.CooldownReason),
 		"awaiting_post_cooldown_reset": rec.AwaitingPostCooldownReset,
 		"server_time":                  now.Format(time.RFC3339),
 	}

@@ -601,6 +601,12 @@ func TestManagementCooldownsAPIAndWebUI(t *testing.T) {
 			"1000",
 			"/workbuddy/cooldowns",
 			"/workbuddy/cooldowns/clear",
+			"cooldown_reason",
+			"rate_limit_cooldown_minutes",
+			"config/plugins/configs",
+			"omc-workbuddy-oauth",
+			"短期限流",
+			"额度耗尽",
 		} {
 			if !strings.Contains(html, want) {
 				t.Fatalf("HTML missing expected token %q", want)
@@ -732,5 +738,334 @@ func TestManagementCooldownsAPIAndWebUI(t *testing.T) {
 	}))
 	if got := wrongMethodOut.(pluginapi.ManagementResponse); got.StatusCode != http.StatusMethodNotAllowed || got.Headers.Get("Allow") != http.MethodPost {
 		t.Fatalf("GET clear status = %+v, want 405 Allow: POST", got)
+	}
+}
+
+func TestRateLimitCooldownMinutesConfigParsing(t *testing.T) {
+	resetPluginState()
+
+	if cfg := getConfig(); cfg.RateLimitCooldownMinutes != 5 || configuredRateLimitCooldownMinutes() != 5 || rateLimitCooldownDuration() != 5*time.Minute {
+		t.Fatalf("default rate_limit_cooldown_minutes = %d (%s), want 5 (5m)", cfg.RateLimitCooldownMinutes, rateLimitCooldownDuration())
+	}
+
+	validCases := []struct {
+		yaml string
+		want int
+	}{
+		{"", 5},
+		{"rate_limit_cooldown_minutes: 1\n", 1},
+		{"rate_limit_cooldown_minutes: 15\n", 15},
+		{"rate_limit_cooldown_minutes: 60\n", 60},
+		{"cooldown_hours: 12\nrate_limit_cooldown_minutes: 10\ncooldown_status_codes: [429]\n", 10},
+	}
+	for _, tc := range validCases {
+		if err := configure([]byte(tc.yaml)); err != nil {
+			t.Fatalf("configure(%q) failed: %v", tc.yaml, err)
+		}
+		if got := getConfig().RateLimitCooldownMinutes; got != tc.want {
+			t.Fatalf("configure(%q) rate_limit_cooldown_minutes = %d, want %d", tc.yaml, got, tc.want)
+		}
+		if got := rateLimitCooldownDuration(); got != time.Duration(tc.want)*time.Minute {
+			t.Fatalf("configure(%q) rateLimitCooldownDuration() = %s, want %dm", tc.yaml, got, tc.want)
+		}
+	}
+
+	for _, raw := range []string{
+		"rate_limit_cooldown_minutes: 0",
+		"rate_limit_cooldown_minutes: -5",
+		"rate_limit_cooldown_minutes: 61",
+	} {
+		if err := configure([]byte(raw)); err == nil {
+			t.Fatalf("configure(%q) unexpectedly accepted", raw)
+		}
+	}
+	_ = configure(nil)
+}
+
+func TestDualCooldownReasonStateMachineInvariants(t *testing.T) {
+	resetPluginState()
+	useTestAuthDir(t, t.TempDir())
+	now := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	cooldownNow = func() time.Time { return now }
+	if err := configure([]byte("rate_limit_cooldown_minutes: 5\ncooldown_hours: 24\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. A fresh short rate limit: 5m window, source=short_rate_limit, reason=rate_limit,
+	//    never arms awaiting_post_cooldown_reset and never touches quota_reset_at.
+	rec := recordModelCooldownEvent(cooldownEvent{
+		AuthID: "acct-rl.json", Model: "glm-5.3", Site: siteWorkBuddy,
+		StatusCode: 429, Reason: cooldownReasonRateLimit, Now: now,
+	})
+	if rec.CooldownReason != cooldownReasonRateLimit || rec.CooldownSource != cooldownSourceShortRateLimit {
+		t.Fatalf("fresh rate_limit record = %+v", rec)
+	}
+	if !rec.CooldownUntil.Equal(now.Add(5 * time.Minute)) {
+		t.Fatalf("rate_limit cooldown_until = %s, want %s", rec.CooldownUntil, now.Add(5*time.Minute))
+	}
+	if rec.AwaitingPostCooldownReset || !rec.QuotaResetAt.IsZero() {
+		t.Fatalf("rate_limit must not arm awaiting or touch quota_reset_at: %+v", rec)
+	}
+
+	// 2. An active rate_limit is never shortened by an earlier candidate deadline.
+	rec = recordModelCooldownEvent(cooldownEvent{
+		AuthID: "acct-rl.json", Model: "glm-5.3", Site: siteWorkBuddy,
+		StatusCode: 429, Reason: cooldownReasonRateLimit,
+		UpstreamUntil: now.Add(2 * time.Minute), HasUpstreamDeadline: true, Now: now.Add(30 * time.Second),
+	})
+	if !rec.CooldownUntil.Equal(now.Add(5*time.Minute)) || rec.CooldownSource != cooldownSourceShortRateLimit {
+		t.Fatalf("earlier candidate shortened active rate_limit: %+v", rec)
+	}
+
+	// 3. An active rate_limit followed by quota_exhausted upgrades reason, extends until and arms awaiting.
+	quotaUntil := now.Add(24 * time.Hour)
+	rec = recordModelCooldownEvent(cooldownEvent{
+		AuthID: "acct-rl.json", Model: "glm-5.3", Site: siteWorkBuddy,
+		StatusCode: 429, BusinessCode: "14018", Reason: cooldownReasonQuotaExhausted,
+		UpstreamUntil: quotaUntil, HasUpstreamDeadline: true, Now: now.Add(time.Minute),
+	})
+	if rec.CooldownReason != cooldownReasonQuotaExhausted || !rec.CooldownUntil.Equal(quotaUntil) || rec.CooldownSource != cooldownSourceUpstreamRetryAfter {
+		t.Fatalf("rate_limit -> quota_exhausted upgrade failed: %+v", rec)
+	}
+	if !rec.AwaitingPostCooldownReset || !rec.QuotaResetAt.IsZero() {
+		t.Fatalf("quota_exhausted upgrade state = %+v", rec)
+	}
+
+	// 4. An active 24h quota_exhausted is never shortened or downgraded by a later rate_limit.
+	rec = recordModelCooldownEvent(cooldownEvent{
+		AuthID: "acct-rl.json", Model: "glm-5.3", Site: siteWorkBuddy,
+		StatusCode: 429, Reason: cooldownReasonRateLimit, Now: now.Add(2 * time.Minute),
+	})
+	if rec.CooldownReason != cooldownReasonQuotaExhausted || !rec.CooldownUntil.Equal(quotaUntil) || rec.CooldownSource != cooldownSourceUpstreamRetryAfter {
+		t.Fatalf("rate_limit downgraded or shortened the 24h quota cooldown: %+v", rec)
+	}
+	if !rec.AwaitingPostCooldownReset {
+		t.Fatalf("awaiting flag lost while quota cooldown active: %+v", rec)
+	}
+
+	// 5. rate_limit never modifies an existing quota_reset_at window (Branch A).
+	recordModelCooldown("acct-rl.json", "gpt-5.5", siteWorkBuddy, 429, "14018", now.Add(time.Hour), true, now)
+	afterExpiry := now.Add(2 * time.Hour)
+	now = afterExpiry
+	branchA := recordModelSuccess("acct-rl.json", "gpt-5.5", siteWorkBuddy, afterExpiry)
+	if branchA.QuotaResetAt.IsZero() || branchA.AwaitingPostCooldownReset {
+		t.Fatalf("Branch A state = %+v", branchA)
+	}
+	now = afterExpiry.Add(time.Hour)
+	rec = recordModelCooldownEvent(cooldownEvent{
+		AuthID: "acct-rl.json", Model: "gpt-5.5", Site: siteWorkBuddy,
+		StatusCode: 429, Reason: cooldownReasonRateLimit, Now: now,
+	})
+	if !rec.QuotaResetAt.Equal(branchA.QuotaResetAt) || rec.AwaitingPostCooldownReset {
+		t.Fatalf("rate_limit modified quota_reset_at or armed awaiting: %+v", rec)
+	}
+
+	// 6. Clearing a rate_limit cooldown must NOT arm awaiting_post_cooldown_reset.
+	clearedRec, cleared := clearModelCooldown("acct-rl.json", "gpt-5.5", now.Add(time.Minute))
+	if !cleared || !clearedRec.CooldownUntil.IsZero() || clearedRec.CooldownSource != "" {
+		t.Fatalf("clear rate_limit = %+v cleared=%v", clearedRec, cleared)
+	}
+	if clearedRec.AwaitingPostCooldownReset {
+		t.Fatalf("clearing rate_limit armed awaiting_post_cooldown_reset: %+v", clearedRec)
+	}
+
+	// 7. Clearing a quota_exhausted cooldown preserves awaiting_post_cooldown_reset = true.
+	recordModelCooldown("acct-rl.json", "deepseek-v4.1-flash", siteWorkBuddy, 429, "14018", time.Time{}, false, now)
+	clearedRec, cleared = clearModelCooldown("acct-rl.json", "deepseek-v4.1-flash", now.Add(time.Minute))
+	if !cleared || !clearedRec.AwaitingPostCooldownReset {
+		t.Fatalf("clear quota_exhausted = %+v cleared=%v, want awaiting=true", clearedRec, cleared)
+	}
+}
+
+func TestLegacyCooldownStateFileDefaultsReasonToQuotaExhausted(t *testing.T) {
+	resetPluginState()
+	authDir := t.TempDir()
+	useTestAuthDir(t, authDir)
+	now := time.Date(2026, 5, 2, 8, 0, 0, 0, time.UTC)
+
+	legacy := map[string]any{
+		"version": 1,
+		"accounts": map[string]any{
+			"legacy-1.json": map[string]any{
+				"glm-5.3": map[string]any{
+					"cooldown_until":               now.Add(2 * time.Hour).Format(time.RFC3339),
+					"cooldown_source":              cooldownSourceDefault24h,
+					"awaiting_post_cooldown_reset": true,
+					"updated_at":                   now.Format(time.RFC3339),
+				},
+			},
+		},
+	}
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(authDir, cooldownsFileName), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resetCooldownState()
+	cooldownNow = func() time.Time { return now }
+
+	rec, ok := cooldownRecordFor("legacy-1.json", "glm-5.3")
+	if !ok {
+		t.Fatal("legacy record was not loaded")
+	}
+	if rec.CooldownReason != cooldownReasonQuotaExhausted {
+		t.Fatalf("legacy empty cooldown_reason = %q, want %q", rec.CooldownReason, cooldownReasonQuotaExhausted)
+	}
+	if !rec.AwaitingPostCooldownReset || !rec.CooldownUntil.Equal(now.Add(2*time.Hour)) {
+		t.Fatalf("legacy record = %+v", rec)
+	}
+
+	out := handleGetCooldowns("")
+	if out.StatusCode != http.StatusOK {
+		t.Fatalf("GET cooldowns status = %d", out.StatusCode)
+	}
+	var payload cooldownListResponse
+	if err := json.Unmarshal(out.Body, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Items) != 1 || payload.Items[0].CooldownReason != cooldownReasonQuotaExhausted {
+		t.Fatalf("items = %+v, want one quota_exhausted item", payload.Items)
+	}
+	if payload.Config.RateLimitCooldownMinutes != 5 {
+		t.Fatalf("config.rate_limit_cooldown_minutes = %d, want 5", payload.Config.RateLimitCooldownMinutes)
+	}
+}
+
+func TestManagementCooldownsRateLimitFieldsAndNoNewRoutes(t *testing.T) {
+	resetPluginState()
+	useTestAuthDir(t, t.TempDir())
+	now := time.Date(2026, 5, 3, 9, 0, 0, 0, time.UTC)
+	cooldownNow = func() time.Time { return now }
+	if err := configure([]byte("rate_limit_cooldown_minutes: 7\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	// management.register must keep exactly the two existing plugin management routes.
+	regOut, err := handleMethod("management.register", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := regOut.(map[string]any)["routes"].([]map[string]any)
+	if len(routes) != 2 {
+		t.Fatalf("routes = %+v, want exactly 2 existing routes", routes)
+	}
+	if routes[0]["path"] != cooldownsAPIPath || routes[1]["path"] != cooldownsClearAPIPath {
+		t.Fatalf("routes = %+v", routes)
+	}
+
+	recordModelCooldownEvent(cooldownEvent{
+		AuthID: "wb-rl.json", Model: "glm-5.3", Site: siteWorkBuddy,
+		StatusCode: 429, Reason: cooldownReasonRateLimit, Now: now,
+	})
+	recordModelCooldown("wb-q.json", "glm-5.3", siteWorkBuddy, 429, "14018", now.Add(3*time.Hour), true, now)
+
+	out, err := handleMethod("management.handle", mustJSON(t, map[string]any{
+		"Method": http.MethodGet,
+		"Path":   "/v0/management/workbuddy/cooldowns",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := out.(pluginapi.ManagementResponse)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET cooldowns status = %d body=%s", resp.StatusCode, resp.Body)
+	}
+	var payload cooldownListResponse
+	if err := json.Unmarshal(resp.Body, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Config.RateLimitCooldownMinutes != 7 || payload.Config.CooldownHours != 24 {
+		t.Fatalf("config = %+v", payload.Config)
+	}
+	if len(payload.Items) != 2 {
+		t.Fatalf("items = %+v, want 2", payload.Items)
+	}
+	// The 7m short rate limit sorts before the 3h quota cooldown.
+	if payload.Items[0].AuthID != "wb-rl.json" || payload.Items[0].CooldownReason != cooldownReasonRateLimit || payload.Items[0].CooldownSource != cooldownSourceShortRateLimit || payload.Items[0].CooldownRemainingSeconds != 420 || payload.Items[0].AwaitingPostCooldownReset {
+		t.Fatalf("items[0] = %+v", payload.Items[0])
+	}
+	if payload.Items[1].AuthID != "wb-q.json" || payload.Items[1].CooldownReason != cooldownReasonQuotaExhausted || !payload.Items[1].AwaitingPostCooldownReset {
+		t.Fatalf("items[1] = %+v", payload.Items[1])
+	}
+
+	// Clearing the rate_limit record must keep awaiting_post_cooldown_reset = false.
+	clearOut, err := handleMethod("management.handle", mustJSON(t, map[string]any{
+		"Method": http.MethodPost,
+		"Path":   "/v0/management/workbuddy/cooldowns/clear",
+		"Body":   []byte(`{"auth_id":"wb-rl.json","model":"glm-5.3"}`),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	clearResp := clearOut.(pluginapi.ManagementResponse)
+	if clearResp.StatusCode != http.StatusOK {
+		t.Fatalf("clear status = %d body=%s", clearResp.StatusCode, clearResp.Body)
+	}
+	var clearBody struct {
+		Cleared                   bool   `json:"cleared"`
+		CooldownReason            string `json:"cooldown_reason"`
+		AwaitingPostCooldownReset bool   `json:"awaiting_post_cooldown_reset"`
+	}
+	if err := json.Unmarshal(clearResp.Body, &clearBody); err != nil {
+		t.Fatal(err)
+	}
+	if !clearBody.Cleared || clearBody.CooldownReason != cooldownReasonRateLimit || clearBody.AwaitingPostCooldownReset {
+		t.Fatalf("clear body = %+v", clearBody)
+	}
+
+	// WebUI page carries the policy config control wired through the CPA v8
+	// plugin config API with a GET-then-merge-then-PUT sequence, ETag/If-Match
+	// concurrency guard, v0 plugin cooldown routes, and reason-aware modal copy.
+	pageOut, err := handleMethod("management.handle", mustJSON(t, map[string]any{
+		"Method": http.MethodGet,
+		"Path":   resourcePrefix + "/cooldowns",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(pageOut.(pluginapi.ManagementResponse).Body)
+	for _, want := range []string{
+		"rateLimitMinutesInput",
+		"saveRateLimitBtn",
+		"rateLimitSaveStatus",
+		"unwrapPluginConfig",
+		"'/config/plugins/configs/' + encodeURIComponent(PLUGIN_CONFIG_ID)",
+		"omc-workbuddy-oauth",
+		"rate_limit_cooldown_minutes",
+		"Object.assign",
+		"仅对后续新触发的短期限流生效",
+		"data-filter=\"rate_limit\"",
+		"data-filter=\"quota\"",
+		"短期限流不影响额度窗口",
+		"const V0_MANAGEMENT_BASE = '/v0/management'",
+		"const V8_MANAGEMENT_BASE = '/v8/management'",
+		"apiRequestRaw(configPath, 'GET', undefined, V8_MANAGEMENT_BASE)",
+		"apiRequestRaw(configPath, 'PUT', merged, V8_MANAGEMENT_BASE, putHeaders)",
+		"readETag(currentResp.headers)",
+		"'If-Match': etag",
+		"resp.status === 412",
+		"apiRequest('/workbuddy/cooldowns', 'GET', undefined, V0_MANAGEMENT_BASE)",
+		"apiRequest('/workbuddy/cooldowns/clear', 'POST'",
+		"V0_MANAGEMENT_BASE);",
+		"data-reason=\"' + escapeHtml(reason)",
+		"el.modalDescription.textContent",
+		"MODAL_DESC_RATE_LIMIT",
+		"MODAL_DESC_QUOTA",
+		"本次仅解除当前短期限流",
+		"不会置位“待冷却后首次成功”标记",
+		"也不影响 24h 额度重置倒计时",
+		"同时会保留“待冷却后首次成功”标记",
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("cooldowns.html missing expected token %q", want)
+		}
+	}
+	// Guard against the /v0/management prefix regression on the v8 config path.
+	if strings.Contains(html, "'/v0/management' + subpath") ||
+		strings.Contains(html, "apiRequest(configPath") ||
+		regexp.MustCompile(`apiRequestRaw\([^\n]*configPath[^\n]*V0_MANAGEMENT_BASE`).MatchString(html) {
+		t.Fatal("cooldowns.html routes plugin config requests through /v0/management")
 	}
 }

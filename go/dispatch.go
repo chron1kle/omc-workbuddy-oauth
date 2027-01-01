@@ -80,6 +80,7 @@ func registration() any {
 				{Name: "exclude_models", Type: pluginapi.ConfigFieldTypeArray, Default: []string{}, Description: "Model ids this plugin never advertises. WorkBuddy's product config lists models an account's plan does not include, and that is only learned by being refused; naming them here keeps CPA from routing those models to this credential in the first place. A refused model is otherwise hidden on its own for twelve hours."},
 				{Name: "cooldown_hours", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultCooldownHours, Description: "Fallback per-account per-model cooldown and 24h quota reset tracking window in hours (default 24) when upstream does not provide an explicit reset deadline."},
 				{Name: "cooldown_status_codes", Type: pluginapi.ConfigFieldTypeArray, Default: []int{http.StatusTooManyRequests}, Description: "Upstream HTTP status codes (including mapped WorkBuddy business codes such as 14018 -> 429) that trigger per-account per-model cooldown (default [429])."},
+				{Name: "rate_limit_cooldown_minutes", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultRateLimitCooldownMinutes, Description: "Short per-account per-model cooldown window in minutes (1-60, default 5) for a plain 429 rate limit. Kept distinct from the 24h quota-exhaustion cooldown: it never sets awaiting_post_cooldown_reset and never shortens or downgrades an already active quota cooldown."},
 			},
 		},
 		"capabilities": map[string]any{
